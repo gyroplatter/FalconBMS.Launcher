@@ -42,7 +42,7 @@ public static class AxisDefinitionService
         FlightAxis(1,  "Roll",                    "Roll",                "Left",            "Right"),
         FlightAxis(2,  "Yaw",                     "Rudder / Yaw",        "Left",            "Right"),
 
-        Throttle   (3,  "Throttle",               "Throttle",            "Back",       "Forward"),
+        Throttle   (3, "Throttle",                "Throttle",            "Back",       "Forward"),
         GenericAxis(4, "Throttle_Right",          "Throttle Right",      "Back",       "Forward"),
 
         GenericAxis(5, "Toe_Brake",               "Toe Brake",           "Release",         "Apply"),
@@ -63,7 +63,7 @@ public static class AxisDefinitionService
         GenericAxis(16, "COMM_Channel_2",         "Audio Comm Ch2",        "Decrease",     "Increase"),
         GenericAxis(17, "MSL_Volume",             "Missile Volume",        "Decrease",     "Increase"),
         GenericAxis(18, "Threat_Volume",          "Audio Threat Volume",   "Decrease",     "Increase"),
-        GenericAxis(19, "intercom",   "Audio Intercom Volume", "Decrease",     "Increase"),
+        GenericAxis(19, "intercom",               "Audio Intercom Volume", "Decrease",     "Increase"),
         GenericAxis(20, "AI_vs_IVC",              "Audio AI vs IVC",       "Decrease",     "Increase"),
 
         GenericAxis(21, "HUD_Brightness",         "HUD Brightness",         "Dark",            "Bright"),
@@ -236,6 +236,7 @@ public static class AxisDefinitionService
 
         ["HMS_Brightness"] = "3.03 HMCS PANEL",
 
+        ["HUD_Brightness"] = "4.06 ICP",
         ["FLIR_Brightness"] = "4.06 ICP",
         ["Reticle_Depression"] = "4.06 ICP",
 
@@ -243,8 +244,6 @@ public static class AxisDefinitionService
         ["HSI_Course_Knob"] = "4.07 MAIN INTRUMENT",
         ["HSI_Heading_Knob"] = "4.07 MAIN INTRUMENT",
         ["Altimeter_Knob"] = "4.07 MAIN INTRUMENT",
-
-        ["HUD_Brightness"] = "5.02 HUD PANEL",
 
         ["FOV"] = "7.01 VIEW GENERAL CONTROL",
         ["Camera_Distance"] = "7.01 VIEW GENERAL CONTROL",
