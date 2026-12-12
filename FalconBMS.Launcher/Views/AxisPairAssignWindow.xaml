@@ -266,7 +266,8 @@
                                                TextTrimming="CharacterEllipsis"/>
                                 </Grid>
 
-                                <Button Grid.Row="2"
+                                <Button x:Name="MapPrimaryButton"
+                                        Grid.Row="2"
                                         Content="{Binding Primary.MapButtonText}"
                                         Width="146"
                                         HorizontalAlignment="Left"
@@ -497,12 +498,13 @@
                                                TextTrimming="CharacterEllipsis"/>
                                 </Grid>
 
-                                <Button Grid.Row="2"
-                                        Content="{Binding Secondary.MapButtonText}"
-                                        Width="146"
-                                        HorizontalAlignment="Left"
-                                        Command="{Binding MapSecondaryCommand}"
-                                        Margin="0,0,0,12"/>
+                                <Button x:Name="MapSecondaryButton"
+                                            Grid.Row="2"
+                                            Content="{Binding Secondary.MapButtonText}"
+                                            Width="146"
+                                            HorizontalAlignment="Left"
+                                            Command="{Binding MapSecondaryCommand}"
+                                            Margin="0,0,0,12"/>
 
                                 <CheckBox Grid.Row="3"
                                           Content="Invert"
