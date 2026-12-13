@@ -109,6 +109,8 @@ public sealed class MainViewModel : ViewModelBase
 
                 ShowJsonReadFailureStartupWarningIfNeeded();
 
+                ShowDuplicateMappingWarningIfNeeded();
+
                 LoadTheaterForSelectedInstall();
 
                 RefreshLauncherStrips();
@@ -1157,6 +1159,48 @@ public sealed class MainViewModel : ViewModelBase
             return "One or more JSON binding files failed to read.";
 
         return string.Join("\n", CurrentBindingModel.JsonReadFailureMessages);
+    }
+
+
+    private void ShowDuplicateMappingWarningIfNeeded()
+    {
+        if (_deviceJsonReader.DuplicateMappingMessages.Count == 0)
+            return;
+
+        string summary = string.Join(
+            "\n\n",
+            _deviceJsonReader.DuplicateMappingMessages);
+
+        // Display the warning after the binding model and main window are ready.
+        Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            var warningWindow = new DuplicateMappingWindow(summary);
+
+            Window? ownerWindow = Application.Current.MainWindow;
+
+            Window? modalOwner =
+                ownerWindow is not null && ownerWindow.IsVisible
+                    ? ownerWindow
+                    : null;
+
+            if (modalOwner is not null)
+            {
+                warningWindow.Owner = modalOwner;
+            }
+            else
+            {
+                // No visible owner yet: CenterOwner has nothing to center on, and a
+                // taskbar-less dialog could be lost behind the main window.
+                // Same fallback LegacyImportCompleteWindow uses.
+                warningWindow.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                warningWindow.ShowInTaskbar = true;
+            }
+
+            using (FalconBMS.Launcher.MainWindow.BeginModalOverlay(modalOwner))
+            {
+                warningWindow.ShowDialog();
+            }
+        }));
     }
 
     private void ShowJsonReadFailureStartupWarningIfNeeded()

@@ -153,6 +153,17 @@ public sealed class DeviceJsonWriterService
 
     private static string BuildFileName(DeviceBindingProfile profile, string aircraftProfile)
     {
+        return BuildFileName(
+            aircraftProfile,
+            profile.DurableDeviceKey,
+            profile.ProductName);
+    }
+
+    internal static string BuildFileName(
+        string aircraftProfile,
+        string durableDeviceKey,
+        string productName)
+    {
         // Filename format identifies the aircraft profile, durable device key,
         // and human-readable device name for easier sharing and troubleshooting.
         string safeAircraftProfile = SanitizeFileNameSegment(aircraftProfile);
@@ -161,21 +172,21 @@ public sealed class DeviceJsonWriterService
             safeAircraftProfile = "Unknown Aircraft";
 
         string fileNameAircraftProfile = safeAircraftProfile.TrimEnd('.');
-        string fileNameProductName = BuildFileNameProductName(profile);
+        string fileNameProductName = BuildFileNameProductName(productName);
 
-        return $"DeviceBindings_{fileNameAircraftProfile}_{profile.DurableDeviceKey}_{fileNameProductName}.json";
+        return $"DeviceBindings_{fileNameAircraftProfile}_{durableDeviceKey}_{fileNameProductName}.json";
     }
 
     private static string BuildLegacySingleDeviceFileName(DeviceBindingProfile profile)
     {
-        string fileNameProductName = BuildFileNameProductName(profile);
+        string fileNameProductName = BuildFileNameProductName(profile.ProductName);
 
         return $"DeviceBindings_{profile.DurableDeviceKey}_{fileNameProductName}.json";
     }
 
-    private static string BuildFileNameProductName(DeviceBindingProfile profile)
+    private static string BuildFileNameProductName(string productName)
     {
-        string productName = SanitizeFileNameSegment(profile.ProductName);
+        productName = SanitizeFileNameSegment(productName);
 
         if (string.IsNullOrWhiteSpace(productName))
             productName = "Unknown Device";
