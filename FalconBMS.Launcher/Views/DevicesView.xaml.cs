@@ -8,7 +8,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Interop;
 
 namespace FalconBMS.Launcher.Views;
 
@@ -208,18 +207,6 @@ public partial class DevicesView : UserControl
         if (DataContext is not DevicesViewModel viewModel)
             return;
 
-        Window? window =
-            Window.GetWindow(this);
-
-        if (window is null)
-            return;
-
-        IntPtr hwnd =
-            new WindowInteropHelper(window).Handle;
-
-        if (hwnd == IntPtr.Zero)
-            return;
-
         /*
          * Capture all connected joystick-family devices.
          *
@@ -273,7 +260,6 @@ public partial class DevicesView : UserControl
                     {
                         host.Start(
                             Dispatcher,
-                            hwnd,
                             captureKeyboard: false,
                             joystickDevices: joystickDevices);
 

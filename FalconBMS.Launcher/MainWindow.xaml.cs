@@ -1,19 +1,41 @@
-﻿using FalconBMS.Launcher.Services;
+﻿using FalconBMS.Launcher.Input;
+using FalconBMS.Launcher.Services;
 using FalconBMS.Launcher.ViewModels;
 using System;
 using System.ComponentModel;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace FalconBMS.Launcher;
 
 public partial class MainWindow : Window
 {
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    private const int WM_DEVICECHANGE = 0x0219;
+    private const int DBT_DEVNODES_CHANGED = 0x0007;
+
+    private readonly DispatcherTimer _deviceChangeDebounceTimer;
+
+    private HwndSource? _windowSource;
+
+    private bool _deviceChangePending;
+    private volatile bool _isClosing;
 
     private int _modalOverlayDepth;
+
+    // Each refresh waits for its predecessor.
+    // Only the newest discovery result is applied to persistent hardware.
+    private readonly object _refreshSync = new();
+
+    private Task _refreshTask = Task.CompletedTask;
+
+    private int _refreshVersion;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(
@@ -26,6 +48,21 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         DataContext = new MainWindowViewModel();
+
+        ((MainWindowViewModel)DataContext)
+            .Main.PropertyChanged +=
+                MainViewModel_PropertyChanged;
+
+        _deviceChangeDebounceTimer =
+            new DispatcherTimer(
+                DispatcherPriority.Background)
+            {
+                Interval =
+                    TimeSpan.FromMilliseconds(500)
+            };
+
+        _deviceChangeDebounceTimer.Tick +=
+            DeviceChangeDebounceTimer_Tick;
 
         Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
@@ -54,8 +91,178 @@ public partial class MainWindow : Window
     {
         base.OnSourceInitialized(e);
 
-        // The native title bar can only be themed after WPF has created the window handle.
-        ApplyNativeTitleBarTheme(ThemeService.IsCurrentEffectiveThemeDark());
+        ApplyNativeTitleBarTheme(
+            ThemeService.IsCurrentEffectiveThemeDark());
+
+        IntPtr hwnd =
+            new WindowInteropHelper(this).Handle;
+
+        _windowSource =
+            HwndSource.FromHwnd(hwnd);
+
+        _windowSource?.AddHook(
+            MainWindow_WndProc);
+
+        // Only the main window initializes persistent hardware
+        PersistentDirectInputManager.Initialize(hwnd);
+
+        QueuePersistentDeviceRefresh();
+    }
+
+    private void MainViewModel_PropertyChanged(
+        object? sender,
+        PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName ==
+            nameof(MainViewModel.CurrentBindingModel))
+        {
+            QueuePersistentDeviceRefresh();
+        }
+    }
+
+    private void QueuePersistentDeviceRefresh()
+    {
+        if (_isClosing ||
+            DataContext is not MainWindowViewModel viewModel)
+        {
+            return;
+        }
+
+        // Model notifications can occur before WPF creates
+        // the main window's native handle
+        if (new WindowInteropHelper(this).Handle == IntPtr.Zero)
+            return;
+
+        Guid[] connectedDevices =
+            viewModel.Main.CurrentBindingModel.DeviceProfiles
+                .Where(device =>
+                    device.IsConnected &&
+                    device.InstanceGuid != Guid.Empty)
+                .Select(device => device.InstanceGuid)
+                .Distinct()
+                .ToArray();
+
+        lock (_refreshSync)
+        {
+            if (_isClosing)
+                return;
+
+            int version =
+                ++_refreshVersion;
+
+            Task previous =
+                _refreshTask;
+
+            _refreshTask =
+                SynchronizePersistentDevicesAsync(
+                    previous,
+                    version,
+                    connectedDevices);
+        }
+    }
+
+    private async Task SynchronizePersistentDevicesAsync(
+        Task previous,
+        int version,
+        Guid[] connectedDevices)
+    {
+        // Serialize refreshes without blocking the UI thread
+        await previous.ConfigureAwait(false);
+
+        if (_isClosing ||
+            version != Volatile.Read(ref _refreshVersion))
+        {
+            return;
+        }
+
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (!_isClosing &&
+                    version == Volatile.Read(ref _refreshVersion))
+                {
+                    PersistentDirectInputManager.Current
+                        .Synchronize(connectedDevices);
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosing)
+            {
+                DebugDiagnosticsService.Exception(
+                    ex,
+                    "Persistent DirectInput synchronization failed.");
+            }
+        }
+    }
+
+    private IntPtr MainWindow_WndProc(
+        IntPtr hwnd,
+        int msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        ref bool handled)
+    {
+        if (_isClosing ||
+            msg != WM_DEVICECHANGE ||
+            wParam.ToInt32() != DBT_DEVNODES_CHANGED)
+        {
+            return IntPtr.Zero;
+        }
+
+        _deviceChangePending = true;
+
+        // Assignment windows intentionally keep their original device/capture
+        // snapshot. Do not replace the BindingModel underneath one.
+        // The pending hardware refresh runs immediately after the modal closes.
+        if (_modalOverlayDepth > 0)
+        {
+            _deviceChangeDebounceTimer.Stop();
+
+            DebugDiagnosticsService.Info(
+                "WM_DEVICECHANGE detected while a modal Launcher window is open. Device refresh deferred until the window closes.");
+
+            return IntPtr.Zero;
+        }
+
+        ScheduleDeviceChangeRefresh();
+
+        return IntPtr.Zero;
+    }
+
+    private void ScheduleDeviceChangeRefresh()
+    {
+        if (_isClosing)
+            return;
+
+        _deviceChangeDebounceTimer.Stop();
+        _deviceChangeDebounceTimer.Start();
+    }
+
+    private void DeviceChangeDebounceTimer_Tick(
+        object? sender,
+        EventArgs e)
+    {
+        _deviceChangeDebounceTimer.Stop();
+
+        if (_isClosing ||
+            !_deviceChangePending)
+        {
+            return;
+        }
+
+        // A modal may have opened during the debounce interval
+        if (_modalOverlayDepth > 0)
+            return;
+
+        _deviceChangePending = false;
+
+        if (DataContext is MainWindowViewModel viewModel)
+        {
+            viewModel.Main.RefreshBindingModelForDeviceChange();
+        }
     }
 
     private void ThemeService_EffectiveDarkThemeChanged(bool isDarkTheme)
@@ -80,6 +287,15 @@ public partial class MainWindow : Window
         {
             ModalOverlay.Visibility =
                 Visibility.Collapsed;
+
+            if (_deviceChangePending &&
+                !_isClosing)
+            {
+                DebugDiagnosticsService.Info(
+                    "Processing deferred WM_DEVICECHANGE after modal Launcher window closed.");
+
+                ScheduleDeviceChangeRefresh();
+            }
         }
     }
 
@@ -141,19 +357,86 @@ public partial class MainWindow : Window
 
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
+        _isClosing = true;
+        _deviceChangePending = false;
+
+        _deviceChangeDebounceTimer.Stop();
+
         if (DataContext is not MainWindowViewModel viewModel)
             return;
 
         viewModel.SaveOutputsForClose();
     }
 
-    private void MainWindow_Closed(object? sender, EventArgs e)
+    protected override void OnActivated( EventArgs e )
     {
-        ThemeService.EffectiveDarkThemeChanged -= ThemeService_EffectiveDarkThemeChanged;
+        base.OnActivated(e);
+    }
 
-    #if DEBUG
-            PreviewKeyDown -= MainWindow_DebugPreviewKeyDown;
-    #endif
+    protected override void OnDeactivated( EventArgs e )
+    {
+        base.OnDeactivated(e);
+
+        if (DataContext is not MainWindowViewModel viewModel)
+            return;
+
+        viewModel.SaveOutputsOnDeactivationWhenBmsRunning();
+    }
+
+    private void MainWindow_Closed(
+        object? sender,
+        EventArgs e)
+    {
+        if (DataContext is MainWindowViewModel viewModel)
+        {
+            viewModel.Main.PropertyChanged -=
+                MainViewModel_PropertyChanged;
+        }
+
+        Task pendingRefresh;
+
+        lock (_refreshSync)
+        {
+            _isClosing = true;
+
+            ++_refreshVersion;
+
+            pendingRefresh = _refreshTask;
+        }
+
+        // Refresh continuations explicitly avoid the WPF
+        // synchronization context, so waiting here cannot
+        // deadlock against the UI dispatcher.
+        try
+        {
+            pendingRefresh.GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            DebugDiagnosticsService.Exception(
+                ex,
+                "Persistent DirectInput shutdown synchronization failed.");
+        }
+
+        PersistentDirectInputManager.Shutdown();
+
+        _deviceChangeDebounceTimer.Tick -=
+            DeviceChangeDebounceTimer_Tick;
+
+        if (_windowSource is not null)
+        {
+            _windowSource.RemoveHook(
+                MainWindow_WndProc);
+
+            _windowSource = null;
+        }
+
+        ThemeService.EffectiveDarkThemeChanged -=
+            ThemeService_EffectiveDarkThemeChanged;
+
+        #if DEBUG
+                PreviewKeyDown -= MainWindow_DebugPreviewKeyDown;
+        #endif
     }
 
     private sealed class ModalOverlayScope : IDisposable

@@ -1,0 +1,68 @@
+﻿<Window x:Class="FalconBMS.Launcher.Views.DuplicateMappingWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Duplicate Mapping File"
+        Width="740"
+        MinWidth="740"
+        MinHeight="340"
+        MaxHeight="600"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource AppWindowBackgroundBrush}">
+
+    <Grid Margin="24">
+
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Grid.Row="0"
+                   Style="{StaticResource HeadingTextBlockStyle}"
+                   Text="Duplicate Mapping File"/>
+
+        <TextBlock Grid.Row="1"
+                   Margin="0,14,0,0"
+                   TextWrapping="Wrap"
+                   Style="{StaticResource BodyTextBlockStyle}"
+                   Text="The Launcher detected multiple control mapping files for the same device and aircraft. One mapping file will be loaded and any duplicates ignored."/>
+
+        <TextBlock Grid.Row="2"
+                   Margin="0,12,0,0"
+                   TextWrapping="Wrap"
+                   Style="{StaticResource BodyTextBlockStyle}">
+            <Run Text="To resolve this issue, move the unwanted files outside of your BMS "/>
+            <Run FontWeight="SemiBold"
+                 Text="\User\Config\JSON"/>
+            <Run Text=" folder."/>
+        </TextBlock>
+
+        <ScrollViewer Grid.Row="3"
+                      Margin="0,24,0,0"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled">
+
+            <TextBlock x:Name="MappingMessagesTextBlock"
+                       Style="{StaticResource BodyTextBlockStyle}"
+                       TextWrapping="Wrap"/>
+
+        </ScrollViewer>
+
+        <Button Grid.Row="4"
+                Width="120"
+                Height="34"
+                Margin="0,24,0,0"
+                HorizontalAlignment="Right"
+                IsDefault="True"
+                Style="{StaticResource TertiaryButtonStyle}"
+                Content="Continue"
+                Click="ContinueButton_Click"/>
+
+    </Grid>
+
+</Window>

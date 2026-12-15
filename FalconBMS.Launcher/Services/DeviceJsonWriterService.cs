@@ -9,16 +9,32 @@ namespace FalconBMS.Launcher.Services;
 
 public sealed class DeviceJsonWriterService
 {
-    public void Write(string baseDir, IReadOnlyList<DeviceBindingProfile> deviceProfiles)
+    public void Write(
+        string baseDir,
+        IReadOnlyList<DeviceBindingProfile> deviceProfiles,
+        IEnumerable<string> availableAircraftProfiles)
     {
         string actionId = DebugDiagnosticsService.CreateActionId("JSONHOTAS");
         DebugDiagnosticsService.Info($"Device JSON write begin. DeviceCount={deviceProfiles.Count} | ActionId={actionId}");
+
+        // Only aircraft whose FULL KEY catalog loaded are eligible for device JSON output.
+        var availableAircraft = new HashSet<string>(
+            availableAircraftProfiles,
+            StringComparer.OrdinalIgnoreCase);
+
+        if (availableAircraft.Count == 0)
+        {
+            DebugDiagnosticsService.Warn(
+                $"Device JSON write skipped. No available aircraft profiles. | ActionId={actionId}");
+
+            return;
+        }
 
         string jsonDir = Path.Combine(baseDir, "User", "Config", "JSON");
         Directory.CreateDirectory(jsonDir);
 
         foreach (DeviceBindingProfile profile in deviceProfiles)
-            WriteProfile(jsonDir, profile, actionId);
+            WriteProfile(jsonDir, profile, availableAircraft, actionId);
 
         DebugDiagnosticsService.Info($"Device JSON write end. | ActionId={actionId}");
     }
@@ -55,14 +71,30 @@ public sealed class DeviceJsonWriterService
             actionId);
     }
 
-    private static void WriteProfile(string configDir, DeviceBindingProfile profile, string actionId)
+    private static void WriteProfile(
+        string configDir,
+        DeviceBindingProfile profile,
+        HashSet<string> availableAircraft,
+        string actionId)
     {
-        // Persist one JSON file per physical device + aircraft profile.
-        // This makes each file a shareable binding set for one device in one aircraft.
-        foreach (DeviceAircraftBindingProfile aircraft in profile.AircraftProfiles)
-            WriteAircraftProfile(configDir, profile, aircraft, actionId);
+        bool wroteAircraftProfile = false;
 
-        DeleteLegacySingleDeviceProfile(configDir, profile, actionId);
+        // Persist one JSON file per physical device + aircraft profile, but only
+        // for aircraft with a loaded FULL KEY. Existing JSON for other aircraft
+        // is left untouched.
+        foreach (DeviceAircraftBindingProfile aircraft in profile.AircraftProfiles)
+        {
+            if (!availableAircraft.Contains(aircraft.AircraftProfile))
+                continue;
+
+            WriteAircraftProfile(configDir, profile, aircraft, actionId);
+            wroteAircraftProfile = true;
+        }
+
+        // Keep the legacy single-device JSON cleanup, but only after at least
+        // one aircraft file was written
+        if (wroteAircraftProfile)
+            DeleteLegacySingleDeviceProfile(configDir, profile, actionId);
     }
 
     private static void WriteAircraftProfile(
@@ -121,6 +153,17 @@ public sealed class DeviceJsonWriterService
 
     private static string BuildFileName(DeviceBindingProfile profile, string aircraftProfile)
     {
+        return BuildFileName(
+            aircraftProfile,
+            profile.DurableDeviceKey,
+            profile.ProductName);
+    }
+
+    internal static string BuildFileName(
+        string aircraftProfile,
+        string durableDeviceKey,
+        string productName)
+    {
         // Filename format identifies the aircraft profile, durable device key,
         // and human-readable device name for easier sharing and troubleshooting.
         string safeAircraftProfile = SanitizeFileNameSegment(aircraftProfile);
@@ -129,21 +172,21 @@ public sealed class DeviceJsonWriterService
             safeAircraftProfile = "Unknown Aircraft";
 
         string fileNameAircraftProfile = safeAircraftProfile.TrimEnd('.');
-        string fileNameProductName = BuildFileNameProductName(profile);
+        string fileNameProductName = BuildFileNameProductName(productName);
 
-        return $"DeviceBindings_{fileNameAircraftProfile}_{profile.DurableDeviceKey}_{fileNameProductName}.json";
+        return $"DeviceBindings_{fileNameAircraftProfile}_{durableDeviceKey}_{fileNameProductName}.json";
     }
 
     private static string BuildLegacySingleDeviceFileName(DeviceBindingProfile profile)
     {
-        string fileNameProductName = BuildFileNameProductName(profile);
+        string fileNameProductName = BuildFileNameProductName(profile.ProductName);
 
         return $"DeviceBindings_{profile.DurableDeviceKey}_{fileNameProductName}.json";
     }
 
-    private static string BuildFileNameProductName(DeviceBindingProfile profile)
+    private static string BuildFileNameProductName(string productName)
     {
-        string productName = SanitizeFileNameSegment(profile.ProductName);
+        productName = SanitizeFileNameSegment(productName);
 
         if (string.IsNullOrWhiteSpace(productName))
             productName = "Unknown Device";
@@ -211,6 +254,17 @@ public sealed class DeviceJsonWriterService
             WriteProperty(sb, itemIndentLevel + 1, "deadzone", axis.Deadzone, comma: true);
             WriteProperty(sb, itemIndentLevel + 1, "curve", axis.Curve, comma: true);
 
+            // Center calibration is persisted with the logical axis binding.
+            // An unassigned axis always has the default center.
+            WriteProperty(
+                sb,
+                itemIndentLevel + 1,
+                "center_offset",
+                axis.PhysicalAxisIndex.HasValue
+                    ? Math.Max(-10000, Math.Min(10000, axis.CenterOffset))
+                    : 0,
+                comma: true);
+
             if (string.Equals(axis.LogicalAxisName, "Throttle", StringComparison.OrdinalIgnoreCase))
             {
                 WriteProperty(sb, itemIndentLevel + 1, "invert", axis.Invert, comma: true);
@@ -248,10 +302,17 @@ public sealed class DeviceJsonWriterService
         Indent(sb, indentLevel);
         sb.AppendLine("\"button_bindings\": [");
 
-        for (int i = 0; i < buttonBindings.Count; i++)
+        // Sort JSON enties by DX button first,
+        // then by assignment slot (shift/trigger)
+        List<DeviceButtonBinding> sortedBindings = buttonBindings
+            .OrderBy(button => button.ButtonIndex)
+            .ThenBy(button => button.AssignmentIndex)
+            .ToList();
+
+        for (int i = 0; i < sortedBindings.Count; i++)
         {
-            DeviceButtonBinding button = buttonBindings[i];
-            bool isLast = i == buttonBindings.Count - 1;
+            DeviceButtonBinding button = sortedBindings[i];
+            bool isLast = i == sortedBindings.Count - 1;
 
             Indent(sb, itemIndentLevel);
             sb.AppendLine("{");

@@ -25,6 +25,8 @@ public sealed class ControlsViewModel : ViewModelBase
 
     private readonly List<ControlGridRowViewModel> _allRows = new();
 
+    public event EventHandler? BindingModelLoaded;
+
     private Func<string?>? _getBaseDir;
     private Func<BindingModel>? _getBindingModel;
     private Func<Window?>? _getOwnerWindow;
@@ -122,10 +124,50 @@ public sealed class ControlsViewModel : ViewModelBase
     public bool IsUnassignedKeysCategory =>
         string.Equals(SelectedCategory, UnassignedKeysLabel, StringComparison.OrdinalIgnoreCase);
 
+    public string ResultsCountText
+    {
+        get
+        {
+            if (IsUnassignedKeysCategory)
+                return $"Showing {Rows.Count:N0} results";
+
+            int visible = Rows.Count(row =>
+                row.IsAxisRow ||
+                row.IsAxisPairRow ||
+                row.SourceRow?.IsCallback == true);
+
+            int total = _allRows.Count(row =>
+                row.IsAxisRow ||
+                row.IsAxisPairRow ||
+                row.SourceRow?.IsCallback == true);
+
+            return $"Showing {visible:N0} of {total:N0} Mappings";
+        }
+    }
+
+    public string ClearFilterButtonText
+    {
+        get
+        {
+            bool hasTextFilter =
+                !string.IsNullOrWhiteSpace(FilterText);
+
+            bool hasCategoryFilter =
+                !string.Equals(
+                    SelectedCategory,
+                    AllActionsLabel,
+                    StringComparison.OrdinalIgnoreCase);
+
+            return hasTextFilter && hasCategoryFilter
+                ? "Clear Filters"
+                : "Clear Filter";
+        }
+    }
+
     public string HelperText =>
         IsUnassignedKeysCategory
             ? $"These {Rows.Count} keyboard combinations are not currently assigned to this aircraft."
-            : "Double-click a row to map that control to a key, button, axis, or POV hat. Press a key, button, or hat direction to jump to its current assignment. Italicized rows are not editable";
+            : "Double-click a row to map that control to a key, button, axis, or POV hat. Italicized rows are not editable.";
 
     public RelayCommand ClearFilterCommand { get; }
     public RelayCommand ImportBindingsCommand { get; }
@@ -133,7 +175,14 @@ public sealed class ControlsViewModel : ViewModelBase
 
     public ControlsViewModel()
     {
-        ClearFilterCommand = new RelayCommand(ClearFilters, () => true);
+        ClearFilterCommand = new RelayCommand(
+            ClearFilters,
+            () => !string.IsNullOrWhiteSpace(FilterText) ||
+                  !string.Equals(
+                      SelectedCategory,
+                      AllActionsLabel,
+                      StringComparison.OrdinalIgnoreCase));
+
         ImportBindingsCommand = new RelayCommand(ImportBindings, CanImportOrExportBindings);
         ExportBindingsCommand = new RelayCommand(ExportBindings, CanImportOrExportBindings);
     }
@@ -195,6 +244,20 @@ public sealed class ControlsViewModel : ViewModelBase
 
     public void LoadBindingModel(BindingModel bindingModel)
     {
+        // Full binding-model reloads can happen while the user is working in
+        // Controls, such as when a DirectInput device is plugged in or removed.
+        //
+        // Preserve the current Controls context so an unrelated device change
+        // does not move the user back to F-16 / ALL.
+        string? previousAircraftProfile =
+            SelectedProfile?.AircraftProfile;
+
+        string previousCategory =
+            SelectedCategory;
+
+        ControlGridRowViewModel? previousSelectedRow =
+            SelectedRow;
+
         Profiles.Clear();
         DeviceColumns.Clear();
         DeviceNavigationItems.Clear();
@@ -203,24 +266,186 @@ public sealed class ControlsViewModel : ViewModelBase
         foreach (var profile in bindingModel.AircraftProfiles)
             Profiles.Add(profile);
 
-        foreach (var deviceProfile in bindingModel.DeviceProfiles.OrderBy(device => device.DiscoveryIndex))
+        // Only connected, non-suppressed devices are visible and editable
+        // in Controls. Keep all device profiles in the BindingModel so
+        // offline and suppressed mappings remain preserved in JSON.
+        foreach (var deviceProfile
+                 in bindingModel.DeviceProfiles
+                     .Where(device => device.IsConnected && !device.IsSuppressed)
+                     .OrderBy(device => device.DiscoveryIndex))
         {
             DeviceColumns.Add(deviceProfile);
-            DeviceNavigationItems.Add(new ControlsDeviceNavigationItem(deviceProfile));
+
+            DeviceNavigationItems.Add(
+                new ControlsDeviceNavigationItem(
+                    deviceProfile));
         }
 
-        // Set the backing field directly during full model reload so the SelectedProfile
-        // setter does not rebuild/filter the grid once here and then again below.
-        _selectedProfile = Profiles.FirstOrDefault(
-            profile => string.Equals(profile.AircraftProfile, "F-16", StringComparison.OrdinalIgnoreCase))
+        // Restore the aircraft profile the user was viewing when it still exists.
+        // On initial load, or if the previous profile no longer exists, retain the
+        // existing F-16 fallback behavior.
+        BindingAircraftProfile? restoredProfile =
+            !string.IsNullOrWhiteSpace(previousAircraftProfile)
+                ? Profiles.FirstOrDefault(
+                    profile =>
+                        string.Equals(
+                            profile.AircraftProfile,
+                            previousAircraftProfile,
+                            StringComparison.OrdinalIgnoreCase))
+                : null;
+
+        bool restoredPreviousProfile =
+            restoredProfile is not null;
+
+        // Set the backing field directly during full model reload so the
+        // SelectedProfile setter does not rebuild/filter the grid here and then
+        // rebuild/filter it again below.
+        _selectedProfile =
+            restoredProfile
+            ?? Profiles.FirstOrDefault(
+                profile =>
+                    string.Equals(
+                        profile.AircraftProfile,
+                        "F-16",
+                        StringComparison.OrdinalIgnoreCase))
             ?? Profiles.FirstOrDefault();
 
-        OnPropertyChanged(nameof(SelectedProfile));
+        OnPropertyChanged(
+            nameof(SelectedProfile));
 
         RebuildRowsFromSelectedProfile();
         RebuildCategories();
-        SelectedCategory = AllActionsLabel;
+
+        // Restore the previous category only when the previous aircraft profile
+        // was successfully restored. Otherwise use ALL for the fallback profile.
+        _selectedCategory =
+            restoredPreviousProfile
+                ? Categories.FirstOrDefault(
+                      category =>
+                          string.Equals(
+                              category,
+                              previousCategory,
+                              StringComparison.OrdinalIgnoreCase))
+                  ?? AllActionsLabel
+                : AllActionsLabel;
+
+        OnPropertyChanged(
+            nameof(SelectedCategory));
+
+        OnPropertyChanged(
+            nameof(IsUnassignedKeysCategory));
+
+        OnPropertyChanged(
+            nameof(HelperText));
+
+        // FilterText already survives a model reload, so just apply it again
+        // against the restored profile and category.
         ApplyFilters();
+
+        // Grid rows are recreated during a full binding-model reload, so the old
+        // SelectedRow instance cannot survive by reference. Restore the equivalent
+        // row when it is still visible in the rebuilt table.
+        if (restoredPreviousProfile &&
+            previousSelectedRow is not null)
+        {
+            SelectedRow =
+                Rows.FirstOrDefault(
+                    row =>
+                        IsSameControlRow(
+                            row,
+                            previousSelectedRow));
+        }
+
+        // Notify the active Controls view only after the complete model and all
+        // device columns have been rebuilt. This lets it restart buffered
+        // DirectInput once against the final connected-device set.
+        BindingModelLoaded?.Invoke(
+            this,
+            EventArgs.Empty);
+    }
+
+    private static bool IsSameControlRow(
+    ControlGridRowViewModel candidate,
+    ControlGridRowViewModel previousRow)
+    {
+        // Unassigned key rows are generated rather than loaded from the .key file.
+        // Their displayed keyboard combination is their stable identity.
+        if (candidate.IsUnassignedKeyRow ||
+            previousRow.IsUnassignedKeyRow)
+        {
+            return candidate.IsUnassignedKeyRow &&
+                   previousRow.IsUnassignedKeyRow &&
+                   string.Equals(
+                       candidate.UnassignedKey,
+                       previousRow.UnassignedKey,
+                       StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(
+                       candidate.UnassignedModifier,
+                       previousRow.UnassignedModifier,
+                       StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(
+                       candidate.UnassignedBaseKey,
+                       previousRow.UnassignedBaseKey,
+                       StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Axis pair rows are generated and do not have a normal .key source row.
+        // PairId remains stable across a full model rebuild.
+        if (candidate.IsAxisPairRow ||
+            previousRow.IsAxisPairRow)
+        {
+            return candidate.IsAxisPairRow &&
+                   previousRow.IsAxisPairRow &&
+                   string.Equals(
+                       candidate.AxisPairDefinition?.PairId,
+                       previousRow.AxisPairDefinition?.PairId,
+                       StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Individual axis rows are also generated, so use the logical BMS axis
+        // name as their stable identity.
+        if (candidate.IsAxisRow ||
+            previousRow.IsAxisRow)
+        {
+            return candidate.IsAxisRow &&
+                   previousRow.IsAxisRow &&
+                   string.Equals(
+                       candidate.AxisLogicalAxisName,
+                       previousRow.AxisLogicalAxisName,
+                       StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (candidate.SourceRow is null ||
+            previousRow.SourceRow is null)
+        {
+            return false;
+        }
+
+        // Normal .KEY rows can usually be identified by their source line.
+        //
+        // Additional keyboard bindings for the same callback can intentionally
+        // share the source line of their template row, so include the callback
+        // and complete keyboard combination to keep those rows distinct.
+        return candidate.RowKind ==
+                   previousRow.RowKind &&
+               candidate.SourceLineNumber ==
+                   previousRow.SourceLineNumber &&
+               string.Equals(
+                   candidate.SourceRow.CallbackName,
+                   previousRow.SourceRow.CallbackName,
+                   StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(
+                   candidate.SourceRow.KeyScancode,
+                   previousRow.SourceRow.KeyScancode,
+                   StringComparison.OrdinalIgnoreCase) &&
+               candidate.SourceRow.KeyModifierFlags ==
+                   previousRow.SourceRow.KeyModifierFlags &&
+               string.Equals(
+                   candidate.SourceRow.ChordScancode,
+                   previousRow.SourceRow.ChordScancode,
+                   StringComparison.OrdinalIgnoreCase) &&
+               candidate.SourceRow.ChordModifierFlags ==
+                   previousRow.SourceRow.ChordModifierFlags;
     }
 
     private void RebuildRowsFromSelectedProfile()
@@ -606,8 +831,13 @@ public sealed class ControlsViewModel : ViewModelBase
         if (IsUnassignedKeysCategory)
         {
             RebuildUnassignedKeyRows();
+
             OnPropertyChanged(nameof(SummaryText));
+            OnPropertyChanged(nameof(ResultsCountText));
+            OnPropertyChanged(nameof(ClearFilterButtonText));
             OnPropertyChanged(nameof(HelperText));
+
+            ClearFilterCommand.RaiseCanExecuteChanged();
             return;
         }
 
@@ -691,6 +921,10 @@ public sealed class ControlsViewModel : ViewModelBase
                 : null;
 
         OnPropertyChanged(nameof(SummaryText));
+        OnPropertyChanged(nameof(ResultsCountText));
+        OnPropertyChanged(nameof(ClearFilterButtonText));
+
+        ClearFilterCommand.RaiseCanExecuteChanged();
     }
 
     private void RebuildUnassignedKeyRows()
@@ -954,7 +1188,9 @@ public sealed class ControlsViewModel : ViewModelBase
         // The popup uses this first, then re-adds every pending DX input one at a time.
         if (string.IsNullOrWhiteSpace(selectedDeviceKey) || !selectedButtonIndex.HasValue || !selectedAssignmentIndex.HasValue)
         {
-            foreach (DeviceBindingProfile deviceProfile in DeviceColumns)
+            // Only clear assignments from connected devices.
+            // Offline and suppressed devices retain their saved DX and POV mappings.
+            foreach (DeviceBindingProfile deviceProfile in DeviceColumns.Where(device => device.IsConnected))
             {
                 DeviceAircraftBindingProfile? aircraftProfile = deviceProfile.AircraftProfiles.FirstOrDefault(profile =>
                     string.Equals(profile.AircraftProfile, aircraftProfileName, StringComparison.OrdinalIgnoreCase));
@@ -1187,7 +1423,15 @@ public sealed class ControlsViewModel : ViewModelBase
 
                 parts.AddRange(aircraftProfile.PovBindings
                     .Where(binding => string.Equals(binding.CallbackName, callbackName, StringComparison.OrdinalIgnoreCase))
-                    .Select(binding => "POV" + (binding.PovIndex + 1) + " " + GetPovDirectionName(binding.Direction)));
+                    .Select(binding =>
+                    {
+                        string displayText = "POV" + (binding.PovIndex + 1) + " " + GetPovDirectionName(binding.Direction);
+
+                        if (string.Equals(binding.Invoke, "Shift", StringComparison.OrdinalIgnoreCase))
+                            displayText += " SHIFT";
+
+                        return displayText;
+                    }));
 
                 cell.DisplayText = string.Join(", ", parts);
             }
@@ -1334,6 +1578,7 @@ public sealed class ControlsViewModel : ViewModelBase
                             axis.Saturation ?? "",
                             axis.Curve.ToString(),
                             axis.Invert.ToString(),
+                            axis.CenterOffset.ToString(),
                             axis.IdleDetent.ToString(),
                             axis.AfterburnerDetent.ToString()))));
     }
@@ -1349,11 +1594,10 @@ public sealed class ControlsViewModel : ViewModelBase
         changedLogicalAxisNames.Add(
             logicalAxisName);
 
-        // A logical BMS axis should resolve to one physical device axis total.
-        // Clear this logical axis from every device before applying the edited
-        // assignment.
+        // Only connected devices participate in axis conflict resolution.
+        // Offline and suppressed devices retain their saved assignments and tuning.
         foreach (DeviceBindingProfile deviceProfile in
-                 DeviceColumns)
+                 DeviceColumns.Where(device => device.IsConnected))
         {
             foreach (DeviceAxisBinding binding in
                      deviceProfile.AxisBindings.Where(
@@ -1378,6 +1622,7 @@ public sealed class ControlsViewModel : ViewModelBase
                 }
 
                 binding.PhysicalAxisIndex = null;
+                binding.CenterOffset = 0;
 
                 // Clear means the entire logical-axis record returns to its
                 // default state, not only that its physical assignment is removed.
@@ -1481,6 +1726,7 @@ public sealed class ControlsViewModel : ViewModelBase
                 conflict.LogicalAxisName);
 
             conflict.PhysicalAxisIndex = null;
+            conflict.CenterOffset = 0;
         }
 
         DeviceAxisBinding selectedBinding =
@@ -1508,6 +1754,9 @@ public sealed class ControlsViewModel : ViewModelBase
 
         selectedBinding.Invert =
             axisEdit.Invert;
+
+        selectedBinding.CenterOffset =
+            axisEdit.CenterOffset;
 
         changedLogicalAxisNames.Add(
             selectedBinding.LogicalAxisName);
@@ -1539,9 +1788,9 @@ public sealed class ControlsViewModel : ViewModelBase
             logicalAxisName
         };
 
-        // A logical BMS axis should resolve to one physical device axis total.
-        // Clear this logical axis from every device before applying the new assignment.
-        foreach (DeviceBindingProfile deviceProfile in DeviceColumns)
+        // Only connected devices participate in axis conflict resolution.
+        // Offline and suppressed devices retain their saved axis assignments.
+        foreach (DeviceBindingProfile deviceProfile in DeviceColumns.Where(device => device.IsConnected))
         {
             foreach (DeviceAxisBinding binding in deviceProfile.AxisBindings.Where(binding =>
                          string.Equals(binding.LogicalAxisName, logicalAxisName, StringComparison.OrdinalIgnoreCase)))
@@ -1804,9 +2053,13 @@ public sealed class ControlsViewModel : ViewModelBase
             else
                 displayName = deviceProfile.DurableDeviceKey;
 
-            return deviceProfile.IsConnected
-                ? displayName
-                : displayName + " — Offline";
+            if (deviceProfile.IsConnected)
+                return displayName;
+
+            return displayName +
+                (deviceProfile.IsSuppressed
+                    ? " — Suppressed"
+                    : " — Offline");
         }
     }
 

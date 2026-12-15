@@ -28,6 +28,16 @@ public partial class ControlsView : UserControl
     // does not block WPF from rendering the Controls tab.
     private readonly SemaphoreSlim _captureStartGate = new(1, 1);
 
+
+    // Window whose activated/deactivated events gate Controls capture.
+    // Stored, so unloaded can unhook even after the view has left the visual tree.
+    private Window? _activationWindow;
+
+    // True while an Axis / AxisPair / Key Mapping popup is open. Those popups
+    // own their own capture hosts (which intentionally keep running when another
+    // app has focus), so the Controls host must stay stopped until they close
+    private bool _isMappingPopupOpen;
+
     private DirectInputCaptureHost? _captureHost;
     private CancellationTokenSource? _captureStartCancellation;
 
@@ -79,13 +89,73 @@ public partial class ControlsView : UserControl
     {
         SubscribeToViewModel(DataContext as ControlsViewModel);
         RebuildDeviceColumns();
+
+        // Capture only runs while the Launcher window is the active window.
+        HookOwnerWindowActivation();
+
+        // No-op if the window is not currently active (see the guards in
+        // StartKeyboardSearchCapture); OwnerWindow_Activated starts it later.
         StartKeyboardSearchCapture();
     }
 
     private void ControlsView_Unloaded(object sender, RoutedEventArgs e)
     {
+        UnhookOwnerWindowActivation();
         StopKeyboardSearchCapture();
         SubscribeToViewModel(null);
+    }
+
+    private void HookOwnerWindowActivation()
+    {
+        Window? window = Window.GetWindow(this);
+
+        if (window is null ||
+            ReferenceEquals(_activationWindow, window))
+        {
+            return;
+        }
+
+        UnhookOwnerWindowActivation();
+
+        _activationWindow = window;
+        window.Activated += OwnerWindow_Activated;
+        window.Deactivated += OwnerWindow_Deactivated;
+    }
+
+    private void UnhookOwnerWindowActivation()
+    {
+        if (_activationWindow is null)
+            return;
+
+        _activationWindow.Activated -= OwnerWindow_Activated;
+        _activationWindow.Deactivated -= OwnerWindow_Deactivated;
+        _activationWindow = null;
+    }
+
+    private void OwnerWindow_Activated(object? sender, EventArgs e)
+    {
+        // A capture already exists, nothing to do.
+        // This also covers the first activation right after Loaded
+        if (_captureHost is not null ||
+            _captureStartCancellation is not null)
+        {
+            return;
+        }
+
+        if (!IsLoaded)
+            return;
+
+        // The guards inside StartKeyboardSearchCapture handle popup open state
+        StartKeyboardSearchCapture();
+    }
+
+    private void OwnerWindow_Deactivated(object? sender, EventArgs e)
+    {
+        // Launcher lost focus (minimized, different app restored).
+        // Tear down DirectInput completely: no keyboard hook, no listener
+        // threads, no joystick sessions.
+        // Harmless if already stopped (for example while a mapping popup is open)
+        StopKeyboardSearchCapture();
     }
 
     private void ControlsView_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
@@ -105,16 +175,28 @@ public partial class ControlsView : UserControl
 
         if (_subscribedViewModel is not null)
         {
-            _subscribedViewModel.DeviceColumns.CollectionChanged -= DeviceColumns_CollectionChanged;
-            _subscribedViewModel.PropertyChanged -= ControlsViewModel_PropertyChanged;
+            _subscribedViewModel.DeviceColumns.CollectionChanged -=
+                DeviceColumns_CollectionChanged;
+
+            _subscribedViewModel.PropertyChanged -=
+                ControlsViewModel_PropertyChanged;
+
+            _subscribedViewModel.BindingModelLoaded -=
+                ControlsViewModel_BindingModelLoaded;
         }
 
         _subscribedViewModel = viewModel;
 
         if (_subscribedViewModel is not null)
         {
-            _subscribedViewModel.DeviceColumns.CollectionChanged += DeviceColumns_CollectionChanged;
-            _subscribedViewModel.PropertyChanged += ControlsViewModel_PropertyChanged;
+            _subscribedViewModel.DeviceColumns.CollectionChanged +=
+                DeviceColumns_CollectionChanged;
+
+            _subscribedViewModel.PropertyChanged +=
+                ControlsViewModel_PropertyChanged;
+
+            _subscribedViewModel.BindingModelLoaded +=
+                ControlsViewModel_BindingModelLoaded;
         }
     }
 
@@ -122,6 +204,20 @@ public partial class ControlsView : UserControl
     {
         if (e.PropertyName == nameof(ControlsViewModel.IsUnassignedKeysCategory))
             RebuildDeviceColumns();
+    }
+
+    private void ControlsViewModel_BindingModelLoaded(
+    object? sender,
+    EventArgs e)
+    {
+        if (!IsLoaded)
+            return;
+
+        // DeviceColumns already raised collection notifications while the model
+        // was rebuilding. Rebuild once more against the completed collection,
+        // then restart Controls own capture with the new connected devices.
+        RebuildDeviceColumns();
+        StartKeyboardSearchCapture();
     }
 
     private void DeviceColumns_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -176,6 +272,7 @@ public partial class ControlsView : UserControl
             var column = new DataGridTemplateColumn
             {
                 Header = GetDeviceColumnHeader(deviceProfile),
+                HeaderStyle = TryFindResource("ControlsTableDeviceColumnHeaderStyle") as Style,
                 CellTemplate = CreateDeviceCellTemplate(deviceProfile.DurableDeviceKey),
                 Width = new DataGridLength(140),
                 MinWidth = 140,
@@ -370,23 +467,32 @@ public partial class ControlsView : UserControl
     {
         string displayName = GetDeviceDisplayName(deviceProfile);
 
+        var deviceName = new TextBlock
+        {
+            Text = displayName,
+            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            LineHeight = 18,
+            MaxHeight = 36
+        };
+
         if (deviceProfile.IsConnected)
-            return displayName;
+            return deviceName;
 
         var panel = new StackPanel
         {
             Orientation = Orientation.Vertical
         };
 
-        panel.Children.Add(new TextBlock
-        {
-            Text = displayName
-        });
+        panel.Children.Add(deviceName);
 
         panel.Children.Add(new TextBlock
         {
-            Text = "Offline",
-            FontStyle = FontStyles.Italic,
+            Text = deviceProfile.IsSuppressed
+                ? "Suppressed"
+                : "Offline",
+            FontStyle = FontStyles.Italic
         });
 
         return panel;
@@ -714,24 +820,19 @@ public partial class ControlsView : UserControl
                     e.OriginalSource as DependencyObject,
                     viewModel);
 
-            IntPtr hwnd =
-                popupOwnerWindow is not null
-                    ? new WindowInteropHelper(
-                        popupOwnerWindow).Handle
-                    : IntPtr.Zero;
-
             axisPairWindow.DataContext =
                             new AxisPairAssignViewModel(
                                 advancedAxisDefinition,
                                 viewModel.DeviceColumns,
                                 clickedDeviceKey,
-                                hwnd,
                                 viewModel.SelectedProfile?.AircraftProfile ?? "",
                                 viewModel.ApplyAxisPairMappingFromPopup,
                                 () => axisPairWindow.Close());
 
             try
             {
+                _isMappingPopupOpen = true;
+
                 using (MainWindow.BeginModalOverlay(popupOwnerWindow))
                 {
                     axisPairWindow.ShowDialog();
@@ -739,6 +840,7 @@ public partial class ControlsView : UserControl
             }
             finally
             {
+                _isMappingPopupOpen = false;
                 StartKeyboardSearchCapture();
             }
 
@@ -760,24 +862,19 @@ public partial class ControlsView : UserControl
                     e.OriginalSource as DependencyObject,
                     viewModel);
 
-            IntPtr hwnd =
-                popupOwnerWindow is not null
-                    ? new WindowInteropHelper(
-                        popupOwnerWindow).Handle
-                    : IntPtr.Zero;
-
             axisWindow.DataContext =
                             new AxisAssignViewModel(
                                 selectedRow,
                                 viewModel.DeviceColumns,
                                 clickedDeviceKey,
-                                hwnd,
                                 viewModel.SelectedProfile?.AircraftProfile ?? "",
                                 viewModel.ApplyAxisMappingFromPopup,
                                 () => axisWindow.Close());
 
             try
             {
+                _isMappingPopupOpen = true;
+
                 using (MainWindow.BeginModalOverlay(popupOwnerWindow))
                 {
                     axisWindow.ShowDialog();
@@ -785,6 +882,7 @@ public partial class ControlsView : UserControl
             }
             finally
             {
+                _isMappingPopupOpen = false;
                 StartKeyboardSearchCapture();
             }
 
@@ -824,6 +922,8 @@ public partial class ControlsView : UserControl
 
         try
         {
+            _isMappingPopupOpen = true;
+
             using (MainWindow.BeginModalOverlay(popupOwnerWindow))
             {
                 window.ShowDialog();
@@ -831,6 +931,7 @@ public partial class ControlsView : UserControl
         }
         finally
         {
+            _isMappingPopupOpen = false;
             StartKeyboardSearchCapture();
         }
     }
@@ -844,6 +945,16 @@ public partial class ControlsView : UserControl
 
         Window? window = Window.GetWindow(this);
         if (window is null)
+            return;
+
+        // A mapping popup owns input while it is open
+        if (_isMappingPopupOpen)
+            return;
+
+        // Never capture while the Launcher is not the active window. This is the
+        // single choke point, so every Start call site (Loaded, model reload,
+        // popup close, reactivation) respects it.
+        if (!window.IsActive)
             return;
 
         IntPtr hwnd = new WindowInteropHelper(window).Handle;
@@ -892,7 +1003,6 @@ public partial class ControlsView : UserControl
                 {
                     host.Start(
                         Dispatcher,
-                        hwnd,
                         captureKeyboard: true,
                         joystickDevices: joystickDevices);
 
@@ -907,11 +1017,18 @@ public partial class ControlsView : UserControl
                 }
             }, cancellation.Token);
 
-            // Controls may have been unloaded or switched to another DataContext
-            // while native DirectInput startup was still completing
+            // Controls may have been unloaded, switched to another DataContext,
+            // lost focus, or had a mapping popup open while native DirectInput
+            // startup was still completing.
+            // Recheck activity as a safeguard in case the Deactivate
+            // event was missed or delayed.
+            // Returning here is safe: the finally block disposes the
+            // unpromoted host.
             if (cancellation.IsCancellationRequested ||
                 !IsLoaded ||
-                !ReferenceEquals(DataContext, viewModel))
+                !ReferenceEquals(DataContext, viewModel) ||
+                _isMappingPopupOpen ||
+                !window.IsActive)
             {
                 return;
             }
@@ -1379,9 +1496,11 @@ public partial class ControlsView : UserControl
             return;
         }
 
+        // DirectInput axis slots can be sparse. AxisCount is the number of
+        // axes on the device, not the highest populated slot in the state array.
         int axisLimit = Math.Min(
-            Math.Min(axisValues.Length, baseline.Length),
-            Math.Max(0, deviceProfile.AxisCount));
+            axisValues.Length,
+            baseline.Length);
 
         for (int axisIndex = 0;
              axisIndex < axisLimit;
@@ -1512,8 +1631,18 @@ public partial class ControlsView : UserControl
         return null;
     }
 
+    private void ControlsGrid_PreviewKeyDown(
+    object sender,
+    KeyEventArgs e)
+    {
+        // DataGrid's built-in Excel-style key nav (Enter, arrows, Ctrl+Arrow,
+        // Ctrl+Shift+Arrow) reuses BMS keybind keystrokes. Suppress those.
+        // DirectInput capture reads raw device state and is unaffected.
+        e.Handled = true;
+    }
 
-     private void CategoryListBox_PreviewMouseLeftButtonUp(
+
+    private void CategoryListBox_PreviewMouseLeftButtonUp(
     object sender,
     MouseButtonEventArgs e)
     {

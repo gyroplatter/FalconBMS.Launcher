@@ -1,4 +1,5 @@
 ﻿using FalconBMS.Launcher.Models;
+using FalconBMS.Launcher.Services;
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -222,16 +223,11 @@ public sealed class DirectInputManager : IDisposable
         if (_getObjectsMethod == null || _deviceObjectEnumType == null)
             return 0;
 
-        object flag;
-
-        try
-        {
-            flag = Enum.Parse(_deviceObjectEnumType, flagName);
-        }
-        catch
-        {
+        // Skip enum names that aren't supported without throwing exceptions
+        if (!Enum.IsDefined(_deviceObjectEnumType, flagName))
             return 0;
-        }
+
+        object flag = Enum.Parse(_deviceObjectEnumType, flagName);
 
         object? result = _getObjectsMethod.Invoke(device, new[] { flag });
 
@@ -352,18 +348,26 @@ public sealed class KeyboardSession : IDisposable
 
     private readonly Thread _listenerThread;
 
+    // Maintained continuously, including when no capture window
+    // is subscribed. Duplicate DOWN and UP reports are ignored.
+    private readonly HashSet<Key> _pressedKeys = new();
+
     private bool _leftShiftPressed;
     private bool _rightShiftPressed;
     private bool _leftControlPressed;
     private bool _rightControlPressed;
     private bool _leftAltPressed;
     private bool _rightAltPressed;
+    private bool _leftWindowsPressed;
+    private bool _rightWindowsPressed;
 
     private bool _disposed;
 
     public event Action<Key, bool, int>? InputReceived;
     public event Action<Exception>? Faulted;
     public event Action<int>? BufferCapacityReached;
+
+    private bool _started;
 
     internal KeyboardSession(
         IDirectInputDevice8 device)
@@ -373,17 +377,35 @@ public sealed class KeyboardSession : IDisposable
         _device.SetEventNotification(
             _dataAvailable);
 
-        _device.Acquire();
-
         _listenerThread =
             new Thread(ListenLoop)
             {
                 IsBackground = true,
                 Name = "DirectInput Keyboard"
             };
+    }
 
+    // The hardware owner attaches fault handlers before starting
+    // the listener. Capture windows never call this method.
+    internal void Start()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(
+                nameof(KeyboardSession));
+
+        if (_started)
+            return;
+
+        _device.Acquire();
+
+        _started = true;
         _listenerThread.Start();
     }
+
+    // Track acquisition loss so warnings and recovery are logged only once
+    // per detected loss
+    private bool _acquisitionLostLogged;
+
 
     private void ListenLoop()
     {
@@ -393,17 +415,43 @@ public sealed class KeyboardSession : IDisposable
             _dataAvailable
         };
 
+
         while (!_disposed)
         {
-            int signaled =
-                WaitHandle.WaitAny(waitHandles);
+            // Wait for a DirectInput event or shutdown
+            int signaled = WaitHandle.WaitAny(waitHandles);
 
             if (signaled == 0 || _disposed)
                 return;
 
+
             try
             {
                 DrainBufferedInput();
+
+                if (_acquisitionLostLogged)
+                {
+                    _acquisitionLostLogged = false;
+
+                    DebugDiagnosticsService.Info(
+                        "Keyboard DirectInput acquisition recovered.");
+                }
+            }
+            catch (Exception ex) when (
+                !_disposed &&
+                DirectInputRecovery.IsAcquisitionLost(ex))
+            {
+                if (!_acquisitionLostLogged)
+                {
+                    _acquisitionLostLogged = true;
+
+                    DebugDiagnosticsService.Warn(
+                        "Keyboard DirectInput acquisition lost. " +
+                        $"HRESULT=0x{DirectInputRecovery.GetHResult(ex):X8}. " +
+                        "Reacquiring.");
+                }
+
+                TryReacquire();
             }
             catch (Exception ex)
             {
@@ -413,6 +461,33 @@ public sealed class KeyboardSession : IDisposable
                 return;
             }
         }
+    }
+
+    private void TryReacquire()
+    {
+        try
+        {
+            _device.Acquire();
+
+            // Key transitions during the outage were lost. Forget held keys
+            // and modifiers so nothing stays stuck down.
+            _pressedKeys.Clear();
+            _leftShiftPressed = false;
+            _rightShiftPressed = false;
+            _leftControlPressed = false;
+            _rightControlPressed = false;
+            _leftAltPressed = false;
+            _rightAltPressed = false;
+            _leftWindowsPressed = false;
+            _rightWindowsPressed = false;
+        }
+
+        catch
+        {
+            // Device is still unavailable (unplugged or another app has priority).
+            // A future DirectInput event may provide another recovery opportunity.
+        }
+
     }
 
     private void DrainBufferedInput()
@@ -430,9 +505,35 @@ public sealed class KeyboardSession : IDisposable
             if (key == Key.Unknown)
                 continue;
 
+            // Only genuine transitions reach capture subscribers.
+            // This state belongs to the persistent hardware listener,
+            // not an individual Controls or Key Mapping window.
+            bool stateChanged = update.IsPressed
+                ? _pressedKeys.Add(key)
+                : _pressedKeys.Remove(key);
+
+            if (!stateChanged)
+                continue;
+
             UpdateModifierState(
                 key,
                 update.IsPressed);
+
+            // Windows keys are reserved. Continue tracking state
+            // but never pass combinations containing either key.
+            if (_leftWindowsPressed ||
+                _rightWindowsPressed)
+            {
+                continue;
+            }
+
+            // Also suppress the Windows key's own release event,
+            // which occurs after its modifier state is cleared.
+            if (key == Key.LeftWindowsKey ||
+                key == Key.RightWindowsKey)
+            {
+                continue;
+            }
 
             InputReceived?.Invoke(
                 key,
@@ -469,6 +570,14 @@ public sealed class KeyboardSession : IDisposable
 
             case Key.RightAlt:
                 _rightAltPressed = isPressed;
+                break;
+
+            case Key.LeftWindowsKey:
+                _leftWindowsPressed = isPressed;
+                break;
+
+            case Key.RightWindowsKey:
+                _rightWindowsPressed = isPressed;
                 break;
         }
     }
@@ -515,7 +624,10 @@ public sealed class KeyboardSession : IDisposable
         {
         }
 
-        if (Thread.CurrentThread != _listenerThread)
+        // Initialization can fail before the listener thread starts.
+        // Only wait for a thread that was actually started.
+        if (_started &&
+            Thread.CurrentThread != _listenerThread)
         {
             try
             {
@@ -579,6 +691,8 @@ public sealed class JoystickSession : IDisposable
     public event Action<Exception>? Faulted;
     public event Action<int>? BufferCapacityReached;
 
+    private bool _started;
+
     internal JoystickSession(
         IDirectInputDevice8 device)
     {
@@ -587,18 +701,46 @@ public sealed class JoystickSession : IDisposable
         _device.SetEventNotification(
             _dataAvailable);
 
-        _device.Acquire();
-
-        SeedInitialState();
-
         _listenerThread =
             new Thread(ListenLoop)
             {
                 IsBackground = true,
                 Name = "DirectInput Joystick"
             };
+    }
 
+    // Signalled once the listener thread has finished startup
+    // (Acquire + initial state seed), whether it succeeded or failed
+    private readonly ManualResetEventSlim _startupComplete = new(false);
+
+    // Startup failure captured on the listener thread and rethrown
+    // to the caller of Start()
+    private Exception? _startupException;
+
+    // Keep Start() synchronous while acquiring on the dedicated listener
+    // thread. Under Wine, acquisition from a temporary Task.Run worker
+    // was followed by DIERR_INPUTLOST after approximately 20 seconds.
+    // Thread-pool worker retirement is the suspected cause.
+    internal void Start()
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(
+                nameof(JoystickSession));
+
+        if (_started)
+            return;
+
+        _started = true;
         _listenerThread.Start();
+
+        _startupComplete.Wait();
+
+        if (_startupException is not null)
+        {
+            throw new InvalidOperationException(
+                "Joystick DirectInput startup failed.",
+                _startupException);
+        }
     }
 
     private void SeedInitialState()
@@ -655,25 +797,73 @@ public sealed class JoystickSession : IDisposable
         // The startup snapshot intentionally emits no events.
     }
 
+    // True while the device is known to be unacquired. Used to log the loss
+    // and the recovery once instead of on every watchdog tick.
+    private bool _acquisitionLostLogged;
+
     private void ListenLoop()
     {
+        // Startup runs on this long-lived dedicated thread so the device's
+        // I/O is owned by a thread that never gets retired
+        try
+        {
+            _device.Acquire();
+            SeedInitialState();
+        }
+        catch (Exception ex)
+        {
+            _startupException = ex;
+            return;
+        }
+        finally
+        {
+            // Always release Start(), including on failure
+            _startupComplete.Set();
+        }
+
         WaitHandle[] waitHandles =
         {
             _stopRequested,
             _dataAvailable
         };
 
+
         while (!_disposed)
         {
-            int signaled =
-                WaitHandle.WaitAny(waitHandles);
+            // Wait for a DirectInput event or shutdown
+            int signaled = WaitHandle.WaitAny(waitHandles);
 
             if (signaled == 0 || _disposed)
                 return;
 
+
             try
             {
                 DrainBufferedInput();
+
+                if (_acquisitionLostLogged)
+                {
+                    _acquisitionLostLogged = false;
+
+                    DebugDiagnosticsService.Info(
+                        "Joystick DirectInput acquisition recovered.");
+                }
+            }
+            catch (Exception ex) when (
+                !_disposed &&
+                DirectInputRecovery.IsAcquisitionLost(ex))
+            {
+                if (!_acquisitionLostLogged)
+                {
+                    _acquisitionLostLogged = true;
+
+                    DebugDiagnosticsService.Warn(
+                        "Joystick DirectInput acquisition lost. " +
+                        $"HRESULT=0x{DirectInputRecovery.GetHResult(ex):X8}. " +
+                        "Reacquiring.");
+                }
+
+                TryReacquire();
             }
             catch (Exception ex)
             {
@@ -683,6 +873,26 @@ public sealed class JoystickSession : IDisposable
                 return;
             }
         }
+    }
+
+    private void TryReacquire()
+    {
+        try
+        {
+            _device.Acquire();
+
+            // Changes made during the outage produced no buffered events.
+            // Reseed the cached axis/button state silently so Controls
+            // reads current values again. SeedInitialState emits no events.
+            SeedInitialState();
+        }
+
+        catch
+        {
+            // Device is still unavailable (unplugged or another app has priority).
+            // A future DirectInput event may provide another recovery opportunity.
+        }
+
     }
 
     private void DrainBufferedInput()
@@ -738,15 +948,26 @@ public sealed class JoystickSession : IDisposable
                 bool isPressed =
                     (update.Value & 0x80) != 0;
 
+                bool stateChanged;
+
                 lock (_stateSync)
                 {
+                    stateChanged =
+                        _buttonStates[buttonIndex] != isPressed;
+
                     _buttonStates[buttonIndex] =
                         isPressed;
                 }
 
-                ButtonChanged?.Invoke(
-                    buttonIndex,
-                    isPressed);
+                // A duplicate is not a new physical input.
+                // The persistent listener maintains this state
+                // independently of capture-window subscriptions.
+                if (stateChanged)
+                {
+                    ButtonChanged?.Invoke(
+                        buttonIndex,
+                        isPressed);
+                }
             }
         }
     }
@@ -835,7 +1056,8 @@ public sealed class JoystickSession : IDisposable
         {
         }
 
-        if (Thread.CurrentThread != _listenerThread)
+        if (_started &&
+            Thread.CurrentThread != _listenerThread)
         {
             try
             {

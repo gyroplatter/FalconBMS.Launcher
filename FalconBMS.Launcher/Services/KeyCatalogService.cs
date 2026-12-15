@@ -51,15 +51,21 @@ public sealed class KeyCatalogService
             return catalogs;
         }
 
-        var keyFiles = Directory
-            .GetFiles(configDir, "BMS - Full*.key", SearchOption.TopDirectoryOnly)
-            .OrderBy(GetSortKey)
-            .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
+        // Only load explicitly registered FULL KEY files.
+        // Missing files are skipped; unregistered files are ignored.
+        string[] fullKeyFiles = SupportedAircraftService
+            .GetAircraft()
+            .Select(aircraft => aircraft.FullKeyFileName)
+            .ToArray();
+
+        var keyFiles = fullKeyFiles
+            .Select(fileName => Path.Combine(configDir, fileName))
+            .Where(File.Exists)
             .ToList();
 
         if (keyFiles.Count == 0)
         {
-            DebugDiagnosticsService.Warn($"KEY catalog load found no BMS - Full*.key files in: {configDir}");
+            DebugDiagnosticsService.Warn($"KEY catalog load found no supported FULL key files in: {configDir}");
             return catalogs;
         }
 
@@ -212,18 +218,17 @@ public sealed class KeyCatalogService
 
     private static string GetAircraftProfile(string path)
     {
-        string fileName = Path.GetFileNameWithoutExtension(path);
+        string fileName = Path.GetFileName(path);
 
-        if (fileName.IndexOf("F15ABCD", StringComparison.OrdinalIgnoreCase) >= 0)
-            return "F-15ABCD";
+        SupportedAircraft? aircraft =
+            SupportedAircraftService.FindByFullKeyFileName(fileName);
 
-        return "F-16";
+        // Unreachable in normal use (the file list comes from the registry),
+        // and LoadForInstall catches per-file failures.
+        if (aircraft is null)
+            throw new InvalidDataException($"Unsupported FULL KEY file: {fileName}");
+
+        return aircraft.AircraftProfile;
     }
 
-    private static int GetSortKey(string path)
-    {
-        return string.Equals(GetAircraftProfile(path), "F-16", StringComparison.OrdinalIgnoreCase)
-            ? 0
-            : 1;
-    }
 }

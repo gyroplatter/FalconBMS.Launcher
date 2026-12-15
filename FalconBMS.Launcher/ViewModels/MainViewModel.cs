@@ -29,7 +29,6 @@ public sealed class MainViewModel : ViewModelBase
     private readonly CallsignService _callsign = new();
     private readonly TheaterDiscoveryService _theaterDiscovery = new();
     private readonly TheaterBackgroundService _theaterBackground = new();
-    private readonly FirstPartyLauncherStripService _firstPartyStrip = new();
     private readonly ThirdPartyLauncherStripService _thirdPartyStrip = new();
     private readonly KeyCatalogService _keyCatalogService = new();
     private readonly BindingModelBuilderService _bindingModelBuilder = new();
@@ -38,6 +37,8 @@ public sealed class MainViewModel : ViewModelBase
     private readonly DeviceBindingProfileBuilderService _deviceBindingProfileBuilder = new();
     private readonly DeviceJsonReaderService _deviceJsonReader = new();
     private readonly LegacyImportService _legacyImport = new();
+    private readonly CallbackValidationService _callbackValidator = new();
+    private readonly LegacyImportBackupService _callbackBackup = new();
 
     // Tracks catalog-vs-JSON differences discovered during startup.
     // This is separate from ControlsViewModel.IsDirty because BMS adding or removing
@@ -64,7 +65,6 @@ public sealed class MainViewModel : ViewModelBase
     public ObservableCollection<BmsInstall> Installs { get; } = new();
     public ObservableCollection<RssItemViewModel> NewsItems { get; } = new();
     public ObservableCollection<string> Theaters { get; } = new();
-    public ObservableCollection<LauncherStripItem> FirstPartyItems { get; } = new();
     public ObservableCollection<ThirdPartyToolItem> ThirdPartyItems { get; } = new();
 
     private bool _isEditingCommunityTools;
@@ -108,6 +108,8 @@ public sealed class MainViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CurrentBindingModel));
 
                 ShowJsonReadFailureStartupWarningIfNeeded();
+
+                ShowDuplicateMappingWarningIfNeeded();
 
                 LoadTheaterForSelectedInstall();
 
@@ -283,6 +285,7 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
+
     private bool _launchDebug = Properties.Settings.Default.CMD_MONO;
     public bool LaunchDebug
     {
@@ -294,6 +297,43 @@ public sealed class MainViewModel : ViewModelBase
             Properties.Settings.Default.Save();
         }
     }
+
+    private bool _closeLauncherOnBmsLaunch =
+        Properties.Settings.Default.CloseLauncherOnBmsLaunch;
+
+    public bool MinimizeLauncherOnBmsLaunch
+    {
+        get => !_closeLauncherOnBmsLaunch;
+        set
+        {
+            if (!value) return;
+            SetCloseLauncherOnBmsLaunch(false);
+        }
+    }
+
+    public bool CloseLauncherOnBmsLaunch
+    {
+        get => _closeLauncherOnBmsLaunch;
+        set
+        {
+            if (!value) return;
+            SetCloseLauncherOnBmsLaunch(true);
+        }
+    }
+
+    private void SetCloseLauncherOnBmsLaunch(bool closeLauncher)
+    {
+        if (!Set(ref _closeLauncherOnBmsLaunch, closeLauncher))
+            return;
+
+        Properties.Settings.Default.CloseLauncherOnBmsLaunch =
+            closeLauncher;
+
+        Properties.Settings.Default.Save();
+
+        OnPropertyChanged(nameof(MinimizeLauncherOnBmsLaunch));
+    }
+
 
     // Look for -nocontrols parameter
     public bool NoControlsMode { get; } =
@@ -433,7 +473,6 @@ public sealed class MainViewModel : ViewModelBase
     public RelayCommand OpenUserCommand { get; }
     public RelayCommand OpenForumCommand { get; }
     public RelayCommand OpenScreenshotsCommand { get; }
-    public RelayCommandParam LaunchFirstPartyCommand { get; }
     public RelayCommandParam LaunchThirdPartyCommand { get; }
     public RelayCommand AddThirdPartyToolCommand { get; }
     public RelayCommand ToggleCommunityToolsEditCommand { get; }
@@ -449,7 +488,6 @@ public sealed class MainViewModel : ViewModelBase
         OpenUserCommand = new RelayCommand(OpenUser, () => SelectedInstall is not null);
         OpenScreenshotsCommand = new RelayCommand(OpenScreenshots, () => SelectedInstall is not null);
         OpenForumCommand = new RelayCommand(OpenForum);
-        LaunchFirstPartyCommand = new RelayCommandParam(LaunchFirstParty, CanLaunchFirstParty);
         LaunchThirdPartyCommand = new RelayCommandParam(LaunchThirdParty);
         AddThirdPartyToolCommand = new RelayCommand(AddThirdPartyTool);
         ToggleCommunityToolsEditCommand =
@@ -510,6 +548,154 @@ public sealed class MainViewModel : ViewModelBase
         LoadFullBindingModelForInstall(SelectedInstall);
         OnPropertyChanged(nameof(CurrentBindingModel));
         ShowJsonReadFailureStartupWarningIfNeeded();
+    }
+
+    public void RefreshBindingModelForDeviceChange()
+    {
+        if (SelectedInstall is null)
+            return;
+
+        try
+        {
+            DebugDiagnosticsService.Info(
+                "Live DirectInput device refresh started.");
+
+            // Enumerate once here so we can ignore unrelated WM_DEVICECHANGE
+            // notifications and reuse the same result if the game-controller
+            // device set actually changed
+            IReadOnlyList<StockDeviceSetupMatch> stockDeviceMatches =
+                _deviceDiscovery.DiscoverAndMatchStockXml(
+                    SelectedInstall.BaseDir);
+
+            if (!HasConnectedDeviceSetChanged(
+                    stockDeviceMatches))
+            {
+                DebugDiagnosticsService.Info(
+                    "Live DirectInput device refresh skipped because the connected game-controller set did not change.");
+
+                return;
+            }
+
+            // The normal model reload reads JSON back from disk. Persist any
+            // current in-memory edits/sync work first so hot-plugging cannot
+            // revert user changes back to an older disk copy
+            if (!SaveBindingJsonBeforeDeviceRefresh())
+                return;
+
+            if (IsOutputSaveBlockedByJsonReadFailure())
+            {
+                // Do not attempt a legacy mini-import while any V3 JSON is in an
+                // unknown/broken state. The normal refresh may still continue,
+                // but no new JSON should be created from legacy data this session.
+                DebugDiagnosticsService.Warn(
+                    "Legacy device mini-import skipped because a binding JSON read failure is blocking safe JSON writes.");
+            }
+            else
+            {
+                string[] existingDurableDeviceKeys =
+                    CurrentBindingModel.DeviceProfiles
+                        .Select(device =>
+                            device.DurableDeviceKey)
+                        .Where(key =>
+                            !string.IsNullOrWhiteSpace(key))
+                        .Distinct(
+                            StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+
+                _legacyImport.ImportLegacyXmlForNewlyConnectedDevices(
+                    SelectedInstall.BaseDir,
+                    stockDeviceMatches,
+                    existingDurableDeviceKeys);
+            }
+
+            DebugDiagnosticsService.Info(
+                "Connected DirectInput device set changed. Rebuilding binding model.");
+
+            LoadFullBindingModelForInstall(
+                SelectedInstall,
+                stockDeviceMatches);
+
+            OnPropertyChanged(
+                nameof(CurrentBindingModel));
+
+            ShowJsonReadFailureStartupWarningIfNeeded();
+
+            DebugDiagnosticsService.Info(
+                "Live DirectInput device refresh complete.");
+        }
+        catch (Exception ex)
+        {
+            DebugDiagnosticsService.Exception(
+                ex,
+                "Live DirectInput device refresh failed.");
+        }
+    }
+
+    private bool SaveBindingJsonBeforeDeviceRefresh()
+    {
+        bool hasUserBindingChanges =
+            ControlsViewModel?.IsDirty == true;
+
+        bool needsJsonSync =
+            _needsKeyboardJsonCatalogSync ||
+            _needsDeviceJsonSync;
+
+        if (!hasUserBindingChanges &&
+            !needsJsonSync)
+        {
+            return true;
+        }
+
+        if (IsOutputSaveBlockedByJsonReadFailure())
+        {
+            DebugDiagnosticsService.Warn(
+                "Live device refresh canceled because binding JSON saving is blocked by an earlier JSON read failure.");
+
+            return false;
+        }
+
+        DebugDiagnosticsService.Info(
+            $"Saving Launcher binding JSON before live device refresh. UserBindingChanges={hasUserBindingChanges} | KeyboardJsonCatalogSync={_needsKeyboardJsonCatalogSync} | DeviceJsonSync={_needsDeviceJsonSync}");
+
+        _launchPrep.SaveBindingJson(
+            SelectedInstall!.BaseDir,
+            CurrentBindingModel);
+
+        _needsKeyboardJsonCatalogSync = false;
+        _needsDeviceJsonSync = false;
+
+        ControlsViewModel?.ResetDirty();
+
+        return true;
+    }
+
+    private bool HasConnectedDeviceSetChanged(
+        IReadOnlyList<StockDeviceSetupMatch> stockDeviceMatches)
+    {
+        string[] currentDevices =
+            CurrentBindingModel.DeviceProfiles
+                .Where(device =>
+                    device.IsConnected ||
+                    device.IsSuppressed)
+                .Select(device =>
+                    $"{device.DurableDeviceKey}|{device.InstanceGuid:D}")
+                .OrderBy(
+                    value => value,
+                    StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+        string[] discoveredDevices =
+            stockDeviceMatches
+                .Select(match =>
+                    $"{match.Device.DurableDeviceKey}|{match.Device.InstanceGuid:D}")
+                .OrderBy(
+                    value => value,
+                    StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+
+        return !currentDevices.SequenceEqual(
+            discoveredDevices,
+            StringComparer.OrdinalIgnoreCase);
     }
 
     private bool HandleStartupLegacyImport(
@@ -602,14 +788,16 @@ public sealed class MainViewModel : ViewModelBase
     }
 
     private static void ShowLegacyImportCompleteMessage(
-        LegacyImportExecutionResult importResult)
+        LegacyImportExecutionResult importResult,
+        bool isCallbackCleanup = false)
     {
         Window? ownerWindow =
             Application.Current.MainWindow;
 
         var completeWindow =
             new LegacyImportCompleteWindow(
-                importResult);
+                importResult,
+                isCallbackCleanup);
 
         // During first-run v2-to-v3 import, this message can appear before MainWindow
         // has been shown. WPF does not allow assigning Owner to a window that has not
@@ -631,16 +819,23 @@ public sealed class MainViewModel : ViewModelBase
     }
 
     /// <summary>
-    /// Builds the complete in-memory binding model for the given install in one pass:
+    /// Builds the complete in-memory binding model for the given install in one pass.
+    /// 
+    /// Steps:
     ///   1. Load BMS - Full*.key catalogs (read-only structure and defaults)
     ///   2. Overlay saved keyboard JSON onto the catalog rows
     ///   3. Discover DirectInput devices and match stock XMLs
     ///   4. Load or build device binding profiles from device JSON (falling back to stock XML)
     ///
+    /// When stockDeviceMatches is supplied, device discovery has already been
+    /// performed by the live-device refresh and is reused here.
+    ///
     /// Deliberately does NOT fire OnPropertyChanged. The caller owns notification timing
     /// so subscribers always see a complete model on the first notification.
     /// </summary>
-    private void LoadFullBindingModelForInstall(BmsInstall install)
+    private void LoadFullBindingModelForInstall(
+        BmsInstall install,
+        IReadOnlyList<StockDeviceSetupMatch>? stockDeviceMatches = null)
     {
         _needsDeviceJsonSync = false;
         _jsonReadFailureBlocksOutputSave = false;
@@ -654,7 +849,10 @@ public sealed class MainViewModel : ViewModelBase
         // JSON overlays saved keyboard state onto that current structure.
         // If FULL and JSON no longer match, remember that JSON needs a catalog sync
         // even if the user does not edit any binding this session.
-        _needsKeyboardJsonCatalogSync = _jsonKeyboardBindingReader.Apply(install.BaseDir, CurrentBindingModel);
+        _needsKeyboardJsonCatalogSync =
+            _jsonKeyboardBindingReader.Apply(
+                install.BaseDir,
+                CurrentBindingModel);
 
         if (_needsKeyboardJsonCatalogSync)
         {
@@ -662,16 +860,52 @@ public sealed class MainViewModel : ViewModelBase
                 "Keyboard JSON catalog sync required. FULL key catalog differences will be synced on close or launch.");
         }
 
-        // Step 3+4: device bindings
-        IReadOnlyList<StockDeviceSetupMatch> stockDeviceMatches =
-            _deviceDiscovery.DiscoverAndMatchStockXml(install.BaseDir);
+        // Step 3+4: device bindings.
+        // A live device refresh can provide the discovery result so DirectInput
+        // is enumerated only once for that device-change operation.
+        stockDeviceMatches ??=
+            _deviceDiscovery.DiscoverAndMatchStockXml(
+                install.BaseDir);
 
         CurrentBindingModel.DeviceProfiles.Clear();
 
-        foreach (DeviceBindingProfile deviceProfile in _deviceJsonReader.LoadOrBuild(install.BaseDir, stockDeviceMatches))
-            CurrentBindingModel.DeviceProfiles.Add(deviceProfile);
+        foreach (DeviceBindingProfile deviceProfile
+                 in _deviceJsonReader.LoadOrBuild(
+                     install.BaseDir,
+                     stockDeviceMatches))
+        {
+            CurrentBindingModel.DeviceProfiles.Add(
+                deviceProfile);
+        }
 
-        _needsDeviceJsonSync = _deviceJsonReader.NeedsJsonSync;
+        // Apply DeviceSuppress.txt after loading the device profiles.
+        // Keep all saved assignments, but treat suppressed devices as offline.
+        HashSet<Guid> suppressedGuids =
+            DeviceSuppressListService.Load(install.BaseDir);
+
+        foreach (DeviceBindingProfile deviceProfile
+                 in CurrentBindingModel.DeviceProfiles)
+        {
+            // A physically missing device remains Offline
+            if (!deviceProfile.IsConnected)
+                continue;
+
+            // Matches either the Instance GUID or Product GUID
+            if (!suppressedGuids.Contains(deviceProfile.InstanceGuid) &&
+                !suppressedGuids.Contains(deviceProfile.ProductGuid))
+            {
+                continue;
+            }
+
+            deviceProfile.IsConnected = false;
+            deviceProfile.IsSuppressed = true;
+
+            DebugDiagnosticsService.Info(
+                $"Device suppressed by DeviceSuppress.txt | Device=\"{deviceProfile.ProductName}\" | ProductGuid={deviceProfile.ProductGuid:B} | InstanceGuid={deviceProfile.InstanceGuid:B}");
+        }
+
+        _needsDeviceJsonSync =
+            _deviceJsonReader.NeedsJsonSync;
 
         if (_needsDeviceJsonSync)
         {
@@ -684,19 +918,161 @@ public sealed class MainViewModel : ViewModelBase
             CurrentBindingModel.HasJsonReadFailureBlockingSave = true;
 
             foreach (string message in _deviceJsonReader.ReadFailureMessages)
-                CurrentBindingModel.JsonReadFailureMessages.Add(message);
+            {
+                CurrentBindingModel.JsonReadFailureMessages.Add(
+                    message);
+            }
         }
 
-        _jsonReadFailureBlocksOutputSave = CurrentBindingModel.HasJsonReadFailureBlockingSave;
+        _jsonReadFailureBlocksOutputSave =
+            CurrentBindingModel.HasJsonReadFailureBlockingSave;
 
         if (_jsonReadFailureBlocksOutputSave)
         {
             DebugDiagnosticsService.Warn(
                 $"Output saving disabled for this launcher run because one or more JSON files failed to read. Failures={CurrentBindingModel.JsonReadFailureMessages.Count}");
 
-            foreach (string message in CurrentBindingModel.JsonReadFailureMessages)
-                DebugDiagnosticsService.Warn($"JSON read failure blocking output save: {message}");
+            foreach (string message
+                     in CurrentBindingModel.JsonReadFailureMessages)
+            {
+                DebugDiagnosticsService.Warn(
+                    $"JSON read failure blocking output save: {message}");
+            }
         }
+
+        // If a JSON file could not be read, the model may hold partial fallback
+        // data, so do not judge or clean anything this run.
+        if (!_jsonReadFailureBlocksOutputSave)
+            ValidateObsoleteCallbacks(install);
+    }
+
+    /// <summary>
+    /// After a BMS update, controls can disappear from the FULL key files.
+    /// This runs once per model load and follows these steps:
+    ///   1. Collect obsolete keyboard rows (reported by the JSON reader) and
+    ///      obsolete DX/POV assignments (found by the validator)
+    ///   2. Nothing obsolete -> return. No backup, no popup, no changes
+    ///   3. Back up the JSON/KEY/XML files into Launcher-Backups.
+    ///      If the backup fails, nothing is removed and saving is blocked.
+    ///   4. Remove the obsolete DX/POV assignments from the in-memory model.
+    ///      (Obsolete keyboard rows are already absent; the existing catalog
+    ///      sync rewrites the keyboard JSON without them.)
+    ///   5. Flag the existing save pipeline to write JSON + KEY + XML on close/launch
+    ///   6. Show the "controls removed" popup
+    /// </summary>
+    private void ValidateObsoleteCallbacks(BmsInstall install)
+    {
+        // Step 1: Collect
+        var obsolete = new List<LegacyImportSkippedItem>();
+
+        obsolete.AddRange(
+            _jsonKeyboardBindingReader.ObsoleteCallbacks);
+
+        obsolete.AddRange(
+            _callbackValidator.FindObsolete(
+                KeyCatalogs,
+                CurrentBindingModel.DeviceProfiles));
+
+        // Step 2: Nothing to do
+        if (obsolete.Count == 0)
+        {
+            DebugDiagnosticsService.Info(
+                "Obsolete callback check complete. Nothing found.");
+
+            return;
+        }
+
+        DebugDiagnosticsService.Warn(
+            $"Obsolete callbacks found | Count={obsolete.Count}");
+
+        // One log line per item so the log alone shows exactly what was removed
+        foreach (LegacyImportSkippedItem item in obsolete)
+        {
+            DebugDiagnosticsService.Warn(
+                $"Obsolete callback | Source=\"{item.SourceName}\" | Control=\"{item.ControlName}\"");
+        }
+
+        // Step 3: Back up before changing anything
+        string configDirectory =
+            Path.Combine(
+                install.BaseDir,
+                "User",
+                "Config");
+
+        LegacyImportBackupResult backup =
+            _callbackBackup.CreateJsonCleanupBackup(
+                configDirectory);
+
+        if (!backup.Succeeded)
+        {
+            string errorMessage =
+                "Some of your control assignments are no longer available in this version " +
+                "of BMS, but a backup of your files could not be created.\n\n" +
+                "Nothing was changed. Saving and launching are disabled for this session " +
+                "to protect your files.\n\n" +
+                backup.ErrorMessage;
+
+            DebugDiagnosticsService.Warn(
+                $"Obsolete callback cleanup canceled. Backup failed: {backup.ErrorMessage}");
+
+            // Reuse the existing "block saving" protection. The flag is reset at the
+            // start of the next model load, which will try the backup again.
+            _jsonReadFailureBlocksOutputSave = true;
+            CurrentBindingModel.HasJsonReadFailureBlockingSave = true;
+            CurrentBindingModel.JsonReadFailureMessages.Add(errorMessage);
+
+            // Show message below, so tell the existing JSON-read-failure
+            // warning not to show a second, differently worded dialog
+            _hasShownJsonReadFailureStartupWarning = true;
+
+            Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                MessageBox.Show(
+                    errorMessage,
+                    "Backup Failed",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+
+                StatusText = "Backup failed. Saving is disabled for this session.";
+            }));
+
+            return;
+        }
+
+        // Step 4: Remove obsolete DX/POV assignments from memory
+        List<LegacyImportSkippedItem> removedDeviceItems =
+            _callbackValidator.RemoveObsolete(
+                KeyCatalogs,
+                CurrentBindingModel.DeviceProfiles);
+
+        if (removedDeviceItems.Count > 0)
+            _needsDeviceJsonSync = true;
+
+        // Step 5: The existing close/launch pipeline writes the cleaned files
+        _needsControlOutputSync = true;
+
+        DebugDiagnosticsService.Info(
+            $"Obsolete callback cleanup complete | Total={obsolete.Count} | " +
+            $"DeviceAssignmentsRemoved={removedDeviceItems.Count} | " +
+            $"Backup=\"{backup.BackupDirectory}\" | FilesBackedUp={backup.FilesCopied}");
+
+        // Step 6: Popup window, deferred to appear after the model finishes loading
+        var notification =
+            new LegacyImportExecutionResult
+            {
+                Succeeded = true,
+                BackupDirectory = backup.BackupDirectory,
+                BackupFilesCopied = backup.FilesCopied
+            };
+
+        notification.SkippedItems.AddRange(obsolete);
+
+        Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            ShowLegacyImportCompleteMessage(
+                notification,
+                isCallbackCleanup: true);
+        }));
     }
 
     private void LoadTheaterForSelectedInstall()
@@ -752,24 +1128,20 @@ public sealed class MainViewModel : ViewModelBase
 
     private void RefreshLauncherStrips()
     {
-        FirstPartyItems.Clear();
-
-        if (SelectedInstall is not null)
-        {
-            foreach (var item in _firstPartyStrip.GetItems(SelectedInstall))
-                FirstPartyItems.Add(item);
-        }
-
         ThirdPartyItems.Clear();
 
-        foreach (var item in _thirdPartyStrip.LoadTools())
+        foreach (ThirdPartyToolItem item in _thirdPartyStrip.LoadTools())
+        {
+            if (item.IsVisible)
+            {
+                _thirdPartyStrip.EnsureToolIcon(
+                    item,
+                    SelectedInstall?.BaseDir);
+            }
+
             ThirdPartyItems.Add(item);
-
-        LaunchFirstPartyCommand.RaiseCanExecuteChanged();
+        }
     }
-
-    private bool CanLaunchFirstParty(object? parameter) =>
-        SelectedInstall is not null && parameter is string id && !string.IsNullOrWhiteSpace(id);
 
     // Set by MainWindowViewModel after construction, so SaveOutputsForClose
     // can check IsDirty and skip the write pipeline when nothing has changed.
@@ -787,6 +1159,48 @@ public sealed class MainViewModel : ViewModelBase
             return "One or more JSON binding files failed to read.";
 
         return string.Join("\n", CurrentBindingModel.JsonReadFailureMessages);
+    }
+
+
+    private void ShowDuplicateMappingWarningIfNeeded()
+    {
+        if (_deviceJsonReader.DuplicateMappingMessages.Count == 0)
+            return;
+
+        string summary = string.Join(
+            "\n\n",
+            _deviceJsonReader.DuplicateMappingMessages);
+
+        // Display the warning after the binding model and main window are ready.
+        Application.Current.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            var warningWindow = new DuplicateMappingWindow(summary);
+
+            Window? ownerWindow = Application.Current.MainWindow;
+
+            Window? modalOwner =
+                ownerWindow is not null && ownerWindow.IsVisible
+                    ? ownerWindow
+                    : null;
+
+            if (modalOwner is not null)
+            {
+                warningWindow.Owner = modalOwner;
+            }
+            else
+            {
+                // No visible owner yet: CenterOwner has nothing to center on, and a
+                // taskbar-less dialog could be lost behind the main window.
+                // Same fallback LegacyImportCompleteWindow uses.
+                warningWindow.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                warningWindow.ShowInTaskbar = true;
+            }
+
+            using (FalconBMS.Launcher.MainWindow.BeginModalOverlay(modalOwner))
+            {
+                warningWindow.ShowDialog();
+            }
+        }));
     }
 
     private void ShowJsonReadFailureStartupWarningIfNeeded()
@@ -829,7 +1243,15 @@ public sealed class MainViewModel : ViewModelBase
         bool hasUserBindingChanges = ControlsViewModel?.IsDirty == true;
         bool needsKeyboardJsonCatalogSync = _needsKeyboardJsonCatalogSync;
         bool needsDeviceJsonSync = _needsDeviceJsonSync;
-        bool needsControlOutputSync = _needsControlOutputSync;
+
+        // Regenerate BMS outputs if DeviceSorting.txt no longer matches
+        // the connected devices
+        bool needsControlOutputSync =
+            _needsControlOutputSync ||
+            (!NoControlsMode &&
+             LegacyDeviceSortingWriterService.NeedsSync(
+                 SelectedInstall.BaseDir,
+                 CurrentBindingModel.DeviceProfiles));
 
         if (IsOutputSaveBlockedByJsonReadFailure())
         {
@@ -886,6 +1308,13 @@ public sealed class MainViewModel : ViewModelBase
         {
             DebugDiagnosticsService.Exception(ex, "SaveOutputsForClose failed");
         }
+    }
+
+    public void SaveOutputsOnDeactivationWhenBmsRunning()
+    {
+        if (!_proc.IsBmsRunning()) return;
+
+        this.SaveOutputsForClose();
     }
 
     private void LaunchSelected()
@@ -985,33 +1414,65 @@ public sealed class MainViewModel : ViewModelBase
             var arguments = BuildFalconArguments();
             DebugDiagnosticsService.Info($"Falcon launch arguments: {arguments}");
 
-            var p = _proc.StartFalcon(SelectedInstall.FalconExePath, arguments);
+
+            var p = _proc.CreateFalconProcess(SelectedInstall.FalconExePath, arguments);
+
+            // Capture the selected behavior for this launch
+            bool closeLauncherAfterLaunch = CloseLauncherOnBmsLaunch;
+
+            if (!closeLauncherAfterLaunch)
+            {
+                // Restore the Launcher when Falcon BMS exits.
+                // This is only needed when the Launcher remains running.
+                p.Exited += (_, _) =>
+                {
+                    DebugDiagnosticsService.Info("Falcon process exited.");
+
+                    Application.Current.Dispatcher.Invoke(() =>
+                    {
+                        var w = Application.Current.MainWindow;
+                        if (w is not null)
+                        {
+                            w.WindowState = WindowState.Normal;
+                            w.Activate();
+                        }
+
+                        StatusText = "";
+                    });
+                };
+
+                p.EnableRaisingEvents = true;
+            }
+
+            DebugDiagnosticsService.Info(
+                $"Launching EXE: {SelectedInstall.FalconExePath} {arguments}".TrimEnd());
+
+            if (!p.Start())
+                throw new InvalidOperationException("Failed to start Falcon BMS.");
+
             DebugDiagnosticsService.Info($"Falcon process started. Id: {p.Id}");
 
             var mainWindow = Application.Current.MainWindow;
             if (mainWindow is not null)
             {
-                mainWindow.WindowState = WindowState.Minimized;
-                DebugDiagnosticsService.Info("Launcher minimized after Falcon process start.");
+                if (closeLauncherAfterLaunch)
+                {
+                    DebugDiagnosticsService.Info(
+                        "Closing Launcher after successful Falcon process start.");
+
+                    // Use the existing window close pipeline.
+                    // This preserves output-save checks and DirectInput cleanup.
+                    mainWindow.Close();
+                }
+                else
+                {
+                    mainWindow.WindowState = WindowState.Minimized;
+
+                    DebugDiagnosticsService.Info(
+                        "Launcher minimized after Falcon process start.");
+                }
             }
 
-            p.EnableRaisingEvents = true;
-            p.Exited += (_, _) =>
-            {
-                DebugDiagnosticsService.Info("Falcon process exited.");
-
-                Application.Current.Dispatcher.Invoke(() =>
-                {
-                    var w = Application.Current.MainWindow;
-                    if (w is not null)
-                    {
-                        w.WindowState = WindowState.Normal;
-                        w.Activate();
-                    }
-
-                    StatusText = "";
-                });
-            };
         }
         catch (Exception ex)
         {
@@ -1176,33 +1637,6 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
-    private void LaunchFirstParty(object? parameter)
-    {
-        if (SelectedInstall is null) return;
-        if (parameter is not string id || string.IsNullOrWhiteSpace(id)) return;
-
-        try
-        {
-            if (string.Equals(id, "updater", StringComparison.OrdinalIgnoreCase))
-            {
-                RunUpdaterSelected();
-                return;
-            }
-
-            var item = _firstPartyStrip.GetItem(SelectedInstall, id);
-            if (item is null)
-                return;
-
-            var process = _proc.StartExecutable(item.ExePath, item.WorkingDirectory);
-
-            if (item.MinimizeLauncherUntilExit)
-                MinimizeWindowUntilProcessEnds(process);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(ex.Message, "Tool Launch Failed", MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-    }
 
     private void LaunchThirdParty(object? parameter)
     {
@@ -1218,12 +1652,116 @@ public sealed class MainViewModel : ViewModelBase
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(item.ExecutablePath) ||
-            !File.Exists(item.ExecutablePath))
+        string? executablePath =
+            _thirdPartyStrip.ResolveExecutablePath(
+                item,
+                SelectedInstall?.BaseDir);
+
+        if (executablePath is null ||
+            string.IsNullOrWhiteSpace(executablePath) ||
+            !File.Exists(executablePath))
+        {
+            if (!_thirdPartyStrip.IsStockTool(item))
+            {
+                MessageBox.Show(
+                    $"{item.DisplayName} could not be found.\n\n" +
+                    "Remove this application and add it again using the correct executable.",
+                    "Application Not Found",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+
+                return;
+            }
+
+            string? expectedFileName =
+                _thirdPartyStrip.GetExpectedExecutableName(
+                    item);
+
+            if (expectedFileName is null ||
+                string.IsNullOrWhiteSpace(expectedFileName))
+            {
+                MessageBox.Show(
+                    $"{item.DisplayName} could not be found.",
+                    "Application Not Found",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+
+                return;
+            }
+
+            var dialog =
+                new OpenFileDialog
+                {
+                    Title =
+                        $"Locate {item.DisplayName} - Select {expectedFileName}",
+                    Filter =
+                        $"{item.DisplayName} executable ({expectedFileName})|{expectedFileName}|Executable files (*.exe)|*.exe",
+                    CheckFileExists = true,
+                    Multiselect = false,
+                    FileName = expectedFileName
+                };
+
+            if (dialog.ShowDialog() != true)
+                return;
+
+            string selectedExecutablePath =
+                dialog.FileName ?? "";
+
+            string previousExecutablePath =
+                item.ExecutablePath;
+
+            if (!_thirdPartyStrip.TrySetStockExecutablePath(
+                    item,
+                    selectedExecutablePath,
+                    SelectedInstall?.BaseDir,
+                    out string? mapError))
+            {
+                MessageBox.Show(
+                    mapError ??
+                    $"{item.DisplayName} could not be connected to the Launcher.",
+                    $"Locate {item.DisplayName}",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+
+                return;
+            }
+
+            if (!_thirdPartyStrip.SaveTools(
+                    ThirdPartyItems,
+                    out string? saveError))
+            {
+                item.ExecutablePath =
+                    previousExecutablePath;
+
+                MessageBox.Show(
+                    saveError ??
+                    $"{item.DisplayName} could not be saved.",
+                    $"Locate {item.DisplayName}",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+
+                return;
+            }
+
+            _thirdPartyStrip.RefreshToolIcon(
+                item,
+                SelectedInstall?.BaseDir);
+
+            executablePath =
+                _thirdPartyStrip.ResolveExecutablePath(
+                    item,
+                    SelectedInstall?.BaseDir);
+
+            DebugDiagnosticsService.Info(
+                $"Community stock tool located | Name={item.DisplayName} | Path={item.ExecutablePath}");
+        }
+
+        if (executablePath is null ||
+            string.IsNullOrWhiteSpace(executablePath) ||
+            !File.Exists(executablePath))
         {
             MessageBox.Show(
-                $"{item.DisplayName} could not be found.\n\n" +
-                "Remove this application and add it again using the correct executable.",
+                $"{item.DisplayName} could not be found.",
                 "Application Not Found",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -1234,7 +1772,7 @@ public sealed class MainViewModel : ViewModelBase
         try
         {
             _proc.StartExecutable(
-                item.ExecutablePath);
+                executablePath);
         }
         catch (Exception ex)
         {
@@ -1251,12 +1789,15 @@ public sealed class MainViewModel : ViewModelBase
     {
         try
         {
-            string executablePath =
-                item.ExecutablePath;
+            string? executablePath =
+                _thirdPartyStrip.ResolveExecutablePath(
+                    item,
+                    SelectedInstall?.BaseDir);
 
             // A previously mapped TrackIR executable disappeared.
-            // Return the seeded tile to its unmapped state and try again.
-            if (!string.IsNullOrWhiteSpace(executablePath) &&
+            // Return the stock tile to its unmapped state and try again.
+            if (executablePath is not null &&
+                !string.IsNullOrWhiteSpace(executablePath) &&
                 !File.Exists(executablePath))
             {
                 DebugDiagnosticsService.Warn(
@@ -1265,24 +1806,20 @@ public sealed class MainViewModel : ViewModelBase
                 _thirdPartyStrip.ClearSeededTrackIrMapping(
                     item);
 
-                executablePath = "";
-
-                RefreshThirdPartyTool(
-                    item);
+                executablePath = null;
 
                 _thirdPartyStrip.SaveTools(
                     ThirdPartyItems,
                     out _);
             }
 
-            if (string.IsNullOrWhiteSpace(executablePath))
+            if (executablePath is null ||
+                string.IsNullOrWhiteSpace(executablePath))
             {
-                // Detection runs only because this is the original seeded
-                // TrackIR tile with no working executable mapping.
                 string? detectedPath =
                     _thirdPartyStrip.TryFindTrackIrExecutable();
 
-                if (detectedPath != null &&
+                if (detectedPath is not null &&
                     !string.IsNullOrWhiteSpace(detectedPath))
                 {
                     if (!_thirdPartyStrip.TryMapSeededTrackIr(
@@ -1300,17 +1837,11 @@ public sealed class MainViewModel : ViewModelBase
                         return;
                     }
 
-                    executablePath =
-                        detectedPath;
-
                     if (!_thirdPartyStrip.SaveTools(
                             ThirdPartyItems,
                             out string? saveError))
                     {
                         _thirdPartyStrip.ClearSeededTrackIrMapping(
-                            item);
-
-                        RefreshThirdPartyTool(
                             item);
 
                         MessageBox.Show(
@@ -1323,32 +1854,55 @@ public sealed class MainViewModel : ViewModelBase
                         return;
                     }
 
-                    RefreshThirdPartyTool(
-                        item);
+                    _thirdPartyStrip.RefreshToolIcon(
+                        item,
+                        bmsBaseDirectory: null);
+
+                    executablePath =
+                        detectedPath;
 
                     DebugDiagnosticsService.Info(
                         $"TrackIR auto-detected | Path={executablePath}");
                 }
                 else
                 {
+                    string? expectedFileName =
+                        _thirdPartyStrip.GetExpectedExecutableName(
+                            item);
+
+                    if (expectedFileName is null ||
+                        string.IsNullOrWhiteSpace(expectedFileName))
+                    {
+                        MessageBox.Show(
+                            "TrackIR is missing its stock executable definition.",
+                            "TrackIR",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+
+                        return;
+                    }
+
                     var dialog =
                         new OpenFileDialog
                         {
                             Title =
                                 "Locate TrackIR - Select your TrackIR executable to connect it to the Launcher",
                             Filter =
-                                "TrackIR executable (TrackIR5.exe)|TrackIR5.exe|Executable files (*.exe)|*.exe",
+                                $"TrackIR executable ({expectedFileName})|{expectedFileName}|Executable files (*.exe)|*.exe",
                             CheckFileExists = true,
                             Multiselect = false,
-                            FileName = "TrackIR5.exe"
+                            FileName = expectedFileName
                         };
 
                     if (dialog.ShowDialog() != true)
                         return;
 
+                    string selectedExecutablePath =
+                        dialog.FileName ?? "";
+
                     if (!_thirdPartyStrip.TryMapSeededTrackIr(
                             item,
-                            dialog.FileName,
+                            selectedExecutablePath,
                             out string? mapError))
                     {
                         MessageBox.Show(
@@ -1361,17 +1915,11 @@ public sealed class MainViewModel : ViewModelBase
                         return;
                     }
 
-                    executablePath =
-                        dialog.FileName;
-
                     if (!_thirdPartyStrip.SaveTools(
                             ThirdPartyItems,
                             out string? saveError))
                     {
                         _thirdPartyStrip.ClearSeededTrackIrMapping(
-                            item);
-
-                        RefreshThirdPartyTool(
                             item);
 
                         MessageBox.Show(
@@ -1384,12 +1932,29 @@ public sealed class MainViewModel : ViewModelBase
                         return;
                     }
 
-                    RefreshThirdPartyTool(
-                        item);
+                    _thirdPartyStrip.RefreshToolIcon(
+                        item,
+                        bmsBaseDirectory: null);
+
+                    executablePath =
+                        selectedExecutablePath;
 
                     DebugDiagnosticsService.Info(
                         $"TrackIR located manually | Path={executablePath}");
                 }
+            }
+
+            if (executablePath is null ||
+                string.IsNullOrWhiteSpace(executablePath) ||
+                !File.Exists(executablePath))
+            {
+                MessageBox.Show(
+                    "TrackIR could not be found.",
+                    "Application Not Found",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+
+                return;
             }
 
             _proc.StartExecutable(
@@ -1405,17 +1970,6 @@ public sealed class MainViewModel : ViewModelBase
         }
     }
 
-    private void RefreshThirdPartyTool(
-        ThirdPartyToolItem item)
-    {
-        int index =
-            ThirdPartyItems.IndexOf(item);
-
-        if (index >= 0)
-            ThirdPartyItems[index] = item;
-    }
-
-
     private void AddThirdPartyTool()
     {
         var dialog =
@@ -1430,10 +1984,76 @@ public sealed class MainViewModel : ViewModelBase
         if (dialog.ShowDialog() != true)
             return;
 
-        var newTool =
-            _thirdPartyStrip.TryCreateTool(
-                dialog.FileName,
+        string selectedExecutablePath =
+            dialog.FileName ?? "";
+
+        ThirdPartyToolItem? matchingStockTool =
+            _thirdPartyStrip.FindStockToolForExecutable(
                 ThirdPartyItems,
+                selectedExecutablePath);
+
+        if (matchingStockTool is not null)
+        {
+            string previousExecutablePath =
+                matchingStockTool.ExecutablePath;
+
+            bool previousVisibility =
+                matchingStockTool.IsVisible;
+
+            if (!_thirdPartyStrip.TrySetStockExecutablePath(
+                    matchingStockTool,
+                    selectedExecutablePath,
+                    SelectedInstall?.BaseDir,
+                    out string? stockMapError))
+            {
+                MessageBox.Show(
+                    stockMapError ??
+                    "The Community Tool could not be connected.",
+                    "Community Tools",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+
+                return;
+            }
+
+            matchingStockTool.IsVisible =
+                true;
+
+            if (_thirdPartyStrip.SaveTools(
+                    ThirdPartyItems,
+                    out string? stockSaveError))
+            {
+                _thirdPartyStrip.RefreshToolIcon(
+                    matchingStockTool,
+                    SelectedInstall?.BaseDir);
+
+                DebugDiagnosticsService.Info(
+                    $"Community stock tool mapped/restored | Name={matchingStockTool.DisplayName} | Path={matchingStockTool.ExecutablePath}");
+
+                return;
+            }
+
+            matchingStockTool.ExecutablePath =
+                previousExecutablePath;
+
+            matchingStockTool.IsVisible =
+                previousVisibility;
+
+            MessageBox.Show(
+                stockSaveError ??
+                "The Community Tool could not be saved.",
+                "Community Tools",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+
+            return;
+        }
+
+        ThirdPartyToolItem? newTool =
+            _thirdPartyStrip.TryCreateTool(
+                selectedExecutablePath,
+                ThirdPartyItems,
+                SelectedInstall?.BaseDir,
                 out string? createError);
 
         if (newTool is null)
@@ -1453,7 +2073,7 @@ public sealed class MainViewModel : ViewModelBase
 
         if (_thirdPartyStrip.SaveTools(
                 ThirdPartyItems,
-                out string? saveError))
+                out string? addSaveError))
         {
             DebugDiagnosticsService.Info(
                 $"Community tool added | Name={newTool.DisplayName} | Path={newTool.ExecutablePath}");
@@ -1468,7 +2088,7 @@ public sealed class MainViewModel : ViewModelBase
             newTool);
 
         MessageBox.Show(
-            saveError ??
+            addSaveError ??
             "The Community Tools list could not be saved.",
             "Community Tools",
             MessageBoxButton.OK,
@@ -1480,6 +2100,34 @@ public sealed class MainViewModel : ViewModelBase
     {
         if (parameter is not ThirdPartyToolItem item)
             return;
+
+        if (_thirdPartyStrip.IsStockTool(item))
+        {
+            item.IsVisible =
+                false;
+
+            if (_thirdPartyStrip.SaveTools(
+                    ThirdPartyItems,
+                    out string? hideError))
+            {
+                DebugDiagnosticsService.Info(
+                    $"Community stock tool hidden | Name={item.DisplayName} | Id={item.Id}");
+
+                return;
+            }
+
+            item.IsVisible =
+                true;
+
+            MessageBox.Show(
+                hideError ??
+                "The Community Tool could not be hidden.",
+                "Community Tools",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+
+            return;
+        }
 
         int removedIndex =
             ThirdPartyItems.IndexOf(item);
@@ -1577,27 +2225,6 @@ public sealed class MainViewModel : ViewModelBase
             MessageBoxImage.Error);
     }
 
-    private void MinimizeWindowUntilProcessEnds(Process process)
-    {
-        var window = Application.Current.MainWindow;
-        if (window is not null)
-            window.WindowState = WindowState.Minimized;
-
-        process.EnableRaisingEvents = true;
-        process.Exited += (_, _) =>
-        {
-            Application.Current.Dispatcher.Invoke(() =>
-            {
-                var w = Application.Current.MainWindow;
-                if (w is not null)
-                {
-                    w.WindowState = WindowState.Normal;
-                    w.Activate();
-                }
-            });
-        };
-    }
-
     private async Task LoadNewsAsync()
     {
         try
@@ -1668,6 +2295,5 @@ public sealed class MainViewModel : ViewModelBase
         OpenDocsCommand.RaiseCanExecuteChanged();
         OpenUserCommand.RaiseCanExecuteChanged();
         OpenScreenshotsCommand.RaiseCanExecuteChanged();
-        LaunchFirstPartyCommand.RaiseCanExecuteChanged();
     }
 }

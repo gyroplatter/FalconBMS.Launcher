@@ -104,6 +104,7 @@ public sealed class JoystickCalService
             actionId);
     }
 
+
     private byte[] BuildJoystickCalBytes(IReadOnlyList<DeviceBindingProfile> deviceProfiles)
     {
         var bytes = new byte[TotalSize];
@@ -112,27 +113,110 @@ public sealed class JoystickCalService
         {
             byte[] block = CreateDefaultBlock();
 
-            string? logicalAxisName = JoystickCalOrder[joystickCalIndex];
+            string logicalAxisName = JoystickCalOrder[joystickCalIndex];
 
-            if (!string.IsNullOrWhiteSpace(logicalAxisName))
+            DeviceAxisBinding? binding =
+                FindAssignedAxisBinding(deviceProfiles, logicalAxisName);
+
+            if (binding is not null)
             {
-                DeviceAxisBinding? binding = FindAssignedAxisBinding(deviceProfiles, logicalAxisName);
+                ApplyAssignedAndInvertFlags(block, binding);
 
-                if (binding is not null)
+                // Write the persistent center calibration stored in the
+                // device JSON. Unassigned axes retain the default zero offset.
+                ApplyCenterOffset(block, binding);
+
+                // Both throttles use the primary Throttle's idle and afterburner detents.
+                if (string.Equals(logicalAxisName, "Throttle", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(logicalAxisName, "Throttle_Right", StringComparison.OrdinalIgnoreCase))
                 {
-                    ApplyAssignedAndInvertFlags(block, binding);
+                    DeviceAxisBinding? throttleBinding =
+                        FindAssignedAxisBinding(deviceProfiles, "Throttle");
 
-                    // Only the primary Throttle axis has detents in this launcher.
-                    // Throttle_Right remains assignable, but does not expose or write detents.
-                    if (string.Equals(binding.LogicalAxisName, "Throttle", StringComparison.OrdinalIgnoreCase))
-                        ApplyThrottleDetents(block, binding);
+                    if (throttleBinding is not null)
+                        ApplyThrottleDetents(block, throttleBinding);
                 }
             }
 
-            Buffer.BlockCopy(block, 0, bytes, joystickCalIndex * EntrySize, EntrySize);
+            Buffer.BlockCopy(
+                block,
+                0,
+                bytes,
+                joystickCalIndex * EntrySize,
+                EntrySize);
         }
 
         return bytes;
+    }
+
+    private static void ApplyCenterOffset(
+        byte[] block,
+        DeviceAxisBinding binding)
+    {
+        int centerOffset = Math.Max(-10000, Math.Min(10000, binding.CenterOffset));
+
+        if (centerOffset == 0)
+            return;
+
+        string axis = binding.LogicalAxisName;
+
+        bool isMainControl =
+            string.Equals(axis, "Pitch", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(axis, "Roll", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(axis, "Yaw", StringComparison.OrdinalIgnoreCase);
+
+        bool isCursor =
+            string.Equals(axis, "Cursor_X", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(axis, "Cursor_Y", StringComparison.OrdinalIgnoreCase);
+
+        if (!isMainControl && !isCursor)
+            return;
+
+        if (isCursor)
+        {
+            int deadzone = binding.Deadzone switch
+            {
+                "Small" => 100,
+                "Medium" => 500,
+                "Large" => 1000,
+                _ => 0
+            };
+
+            // Convert the raw center offset to its post-deadzone value
+            if (deadzone > 0)
+            {
+                centerOffset = (int)Math.Round(
+                    Math.Sign(centerOffset) *
+                    Math.Max(0, Math.Abs(centerOffset) - deadzone) *
+                    10000.0 / (10000 - deadzone),
+                    MidpointRounding.AwayFromZero);
+            }
+        }
+
+        // Only the exported calibration changes, JSON retains the raw offset
+        WriteInt32LittleEndian(block, 0, centerOffset);
+
+        if (isMainControl)
+        {
+            WriteInt32LittleEndian(block, 8, -centerOffset);
+
+        }
+    }
+
+
+
+    private static void WriteInt32LittleEndian(
+        byte[] block,
+        int offset,
+        int value)
+    {
+        unchecked
+        {
+            block[offset + 0] = (byte)value;
+            block[offset + 1] = (byte)(value >> 8);
+            block[offset + 2] = (byte)(value >> 16);
+            block[offset + 3] = (byte)(value >> 24);
+        }
     }
 
     private DeviceAxisBinding? FindAssignedAxisBinding(

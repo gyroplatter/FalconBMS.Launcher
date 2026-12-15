@@ -7,7 +7,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Input;
-using System.Windows.Interop;
 using static FalconBMS.Launcher.ViewModels.DeviceMapHotspotViewModel;
 
 namespace FalconBMS.Launcher.Views;
@@ -70,12 +69,6 @@ public partial class DeviceMapEditorWindow : Window
         if (DataContext is not DeviceMapEditorViewModel viewModel)
             return;
 
-        IntPtr hwnd =
-            new WindowInteropHelper(this).Handle;
-
-        if (hwnd == IntPtr.Zero)
-            return;
-
         DirectInputCaptureDevice[] joystickDevices =
             viewModel.GetCaptureDevices()
                 .Select(device =>
@@ -117,7 +110,6 @@ public partial class DeviceMapEditorWindow : Window
                     {
                         host.Start(
                             Dispatcher,
-                            hwnd,
                             captureKeyboard: false,
                             joystickDevices: joystickDevices);
 

@@ -68,6 +68,7 @@ public partial class AxisPairAssignWindow : Window
         _attachedViewModel.PropertyChanged += AxisPairViewModel_PropertyChanged;
         _attachedViewModel.Primary.PropertyChanged += Primary_PropertyChanged;
         _attachedViewModel.Secondary.PropertyChanged += Secondary_PropertyChanged;
+        UpdateMapButtonStyles();
     }
 
     private void DetachFromViewModel()
@@ -79,6 +80,26 @@ public partial class AxisPairAssignWindow : Window
         _attachedViewModel.Primary.PropertyChanged -= Primary_PropertyChanged;
         _attachedViewModel.Secondary.PropertyChanged -= Secondary_PropertyChanged;
         _attachedViewModel = null;
+    }
+
+    private void UpdateMapButtonStyles()
+    {
+        if (_attachedViewModel is null)
+            return;
+
+        // Highlight Map buttons for unassigned axes.
+        Style tertiaryStyle = (Style)FindResource("TertiaryButtonStyle");
+        Style defaultStyle = (Style)FindResource(typeof(Button));
+
+        MapPrimaryButton.Style =
+            _attachedViewModel.Primary.SelectedPhysicalAxisIndex.HasValue
+                ? defaultStyle
+                : tertiaryStyle;
+
+        MapSecondaryButton.Style =
+            _attachedViewModel.Secondary.SelectedPhysicalAxisIndex.HasValue
+                ? defaultStyle
+                : tertiaryStyle;
     }
 
     private void AxisPairViewModel_PropertyChanged(
@@ -101,6 +122,12 @@ public partial class AxisPairAssignWindow : Window
         object? sender,
         PropertyChangedEventArgs e)
     {
+        if (e.PropertyName ==
+            nameof(AxisPairAssignViewModel.AxisEditViewModel.SelectedPhysicalAxisIndex))
+        {
+            UpdateMapButtonStyles();
+        }
+
         if (IsAxisTuningProperty(e.PropertyName))
         {
             DrawAxisPairPlot();
@@ -112,6 +139,12 @@ public partial class AxisPairAssignWindow : Window
         object? sender,
         PropertyChangedEventArgs e)
     {
+        if (e.PropertyName ==
+            nameof(AxisPairAssignViewModel.AxisEditViewModel.SelectedPhysicalAxisIndex))
+        {
+            UpdateMapButtonStyles();
+        }
+
         if (IsAxisTuningProperty(e.PropertyName))
         {
             DrawAxisPairPlot();
@@ -132,9 +165,7 @@ public partial class AxisPairAssignWindow : Window
                propertyName ==
                    nameof(AxisPairAssignViewModel.AxisEditViewModel.SaturationStep) ||
                propertyName ==
-                   nameof(AxisPairAssignViewModel.AxisEditViewModel.CurveValue) ||
-               propertyName ==
-                   nameof(AxisPairAssignViewModel.AxisEditViewModel.CurveStep);
+                   nameof(AxisPairAssignViewModel.AxisEditViewModel.CurveValue);
     }
 
     private void AxisPairPlotCanvas_SizeChanged(

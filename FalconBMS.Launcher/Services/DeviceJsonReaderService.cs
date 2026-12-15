@@ -13,11 +13,10 @@ public sealed class DeviceJsonReaderService
     // This aircraft profile supplies the authoritative axis block if files differ.
     private const string PrimarySharedAxisAircraftProfile = "F-16";
 
-        private static readonly string[] RequiredAircraftProfiles =
-        {
-            "F-16",
-            "F-15ABCD"
-        };
+    private static readonly string[] RequiredAircraftProfiles =
+        SupportedAircraftService.GetAircraft()
+            .Select(aircraft => aircraft.AircraftProfile)
+            .ToArray();
 
     private readonly DeviceBindingProfileBuilderService _fallbackBuilder = new();
 
@@ -31,6 +30,9 @@ public sealed class DeviceJsonReaderService
     public bool HasReadFailuresBlockingSave { get; private set; }
 
     public List<string> ReadFailureMessages { get; } = new();
+
+    // Duplicate mapping warnings are advisory and do not block saving or launching.
+    public List<string> DuplicateMappingMessages { get; } = new();
 
     /// <summary>
     /// True when startup had to rebuild missing device JSON content from stock/defaults.
@@ -46,13 +48,14 @@ public sealed class DeviceJsonReaderService
         HasReadFailuresBlockingSave = false;
         NeedsJsonSync = false;
         ReadFailureMessages.Clear();
+        DuplicateMappingMessages.Clear();
 
         string actionId = DebugDiagnosticsService.CreateActionId("JSONHOTASREAD");
         DebugDiagnosticsService.Info($"Device JSON read begin. DetectedDeviceCount={matches.Count} | ActionId={actionId}");
 
         string jsonDir = Path.Combine(baseDir, "User", "Config", "JSON");
         var profiles = new List<DeviceBindingProfile>();
-        Dictionary<string, SavedDeviceJsonGroup> savedProfilesByDurableKey = LoadSavedDeviceJson(jsonDir, actionId);
+        Dictionary<string, SavedDeviceJsonGroup> savedProfilesByDurableKey = LoadSavedDeviceJson(jsonDir, matches, actionId);
         var matchedSavedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (StockDeviceSetupMatch match in matches)
@@ -115,7 +118,10 @@ public sealed class DeviceJsonReaderService
         return profiles;
     }
 
-    private Dictionary<string, SavedDeviceJsonGroup> LoadSavedDeviceJson(string jsonDir, string actionId)
+    private Dictionary<string, SavedDeviceJsonGroup> LoadSavedDeviceJson(
+        string jsonDir,
+        IReadOnlyList<StockDeviceSetupMatch> matches,
+        string actionId)
     {
         // Group all device/aircraft JSON files by durable device key so the rest of
         // the app still receives one in-memory DeviceBindingProfile per device.
@@ -166,11 +172,94 @@ public sealed class DeviceJsonReaderService
         {
             group.SortDocuments();
 
+            RemoveDuplicateMappingDocuments(group, matches, actionId);
+
             DebugDiagnosticsService.Info(
                 $"Device JSON group loaded | DurableKey={group.DurableDeviceKey} | FileCount={group.Documents.Count} | Files=\"{string.Join(", ", group.Documents.Select(document => Path.GetFileName(document.Path)))}\" | ActionId={actionId}");
         }
 
         return savedProfilesByDurableKey;
+    }
+
+
+    private void RemoveDuplicateMappingDocuments(
+        SavedDeviceJsonGroup group,
+        IReadOnlyList<StockDeviceSetupMatch> matches,
+        string actionId)
+    {
+        if (group.Documents.Count < 2)
+            return;
+
+        // A device can have one mapping file per aircraft.
+        // Preserve compatibility with legacy combined device JSON files.
+        var duplicateGroups = group.Documents
+            .Where(document => IsSplitDeviceAircraftDocument(document.Document))
+            .GroupBy(
+                document => string.IsNullOrWhiteSpace(document.Document.AircraftProfile)
+                    ? "F-16"
+                    : document.Document.AircraftProfile!,
+                StringComparer.OrdinalIgnoreCase)
+            .Where(documents => documents.Count() > 1)
+            .Select(documents => documents.ToList())
+            .ToList();
+
+        if (duplicateGroups.Count == 0)
+            return;
+
+        // Use the connected device's product name when available.
+        // Offline devices fall back to their saved JSON product name.
+        string? connectedProductName = matches
+            .FirstOrDefault(match =>
+                string.Equals(
+                    match.Device.DurableDeviceKey,
+                    group.DurableDeviceKey,
+                    StringComparison.OrdinalIgnoreCase))
+            ?.Device.ProductName;
+
+        foreach (var duplicates in duplicateGroups)
+        {
+            string aircraftProfile =
+                string.IsNullOrWhiteSpace(duplicates[0].Document.AircraftProfile)
+                    ? "F-16"
+                    : duplicates[0].Document.AircraftProfile!;
+
+            // Prefer the exact filename used by the JSON writer.
+            // If no filename matches, retain the existing alphabetical order.
+            SavedDeviceJson loadedDocument = duplicates.FirstOrDefault(document =>
+                string.Equals(
+                    Path.GetFileName(document.Path),
+                    DeviceJsonWriterService.BuildFileName(
+                        aircraftProfile,
+                        group.DurableDeviceKey,
+                        connectedProductName ?? document.Document.ProductName ?? ""),
+                    StringComparison.OrdinalIgnoreCase))
+                ?? duplicates[0];
+
+            string loadedFileName = Path.GetFileName(loadedDocument.Path);
+            var skippedFileNames = new List<string>();
+
+            foreach (SavedDeviceJson duplicate in duplicates)
+            {
+                if (duplicate == loadedDocument)
+                    continue;
+
+                string skippedFileName = Path.GetFileName(duplicate.Path);
+                skippedFileNames.Add(skippedFileName);
+
+                // Exclude the duplicate from the in-memory model only.
+                // Do not modify or delete the file on disk.
+                group.Documents.Remove(duplicate);
+
+                DebugDiagnosticsService.Warn(
+                    $"Duplicate mapping file detected | DurableKey={group.DurableDeviceKey} | " +
+                    $"Aircraft={aircraftProfile} | Loaded=\"{loadedFileName}\" | " +
+                    $"Skipped=\"{skippedFileName}\" | ActionId={actionId}");
+            }
+
+            DuplicateMappingMessages.Add(
+                $"Loaded: {loadedFileName}\n" +
+                string.Join("\n", skippedFileNames.Select(fileName => $"Skipped: {fileName}")));
+        }
     }
 
     private DeviceBindingProfile BuildFallbackProfile(StockDeviceSetupMatch match, string actionId)
@@ -335,6 +424,12 @@ public sealed class DeviceJsonReaderService
                 Deadzone = axis?.Deadzone ?? "None",
                 Curve = NormalizeAxisCurve(axis?.Curve),
                 Invert = axis?.Invert.GetValueOrDefault() ?? false,
+
+                // Unassigned axes must not retain a center offset
+                CenterOffset = axis?.PhysicalAxisIndex.HasValue == true
+                    ? Math.Max(-10000, Math.Min(10000, axis.CenterOffset ?? 0))
+                    : 0,
+
                 AfterburnerDetent = axis?.AfterburnerDetent,
                 IdleDetent = axis?.IdleDetent
             });
@@ -343,10 +438,16 @@ public sealed class DeviceJsonReaderService
 
     private static int NormalizeAxisCurve(int? curve)
     {
-        if (!curve.HasValue || curve.Value < 1)
+        // Older JSON without a curve field retains its existing
+        // linear default of 1. An explicit 0 must remain disabled.
+        if (!curve.HasValue)
             return 1;
 
-        return curve.Value;
+        return Math.Max(
+            0,
+            Math.Min(
+                100,
+                curve.Value));
     }
 
     private static void ApplyAircraftProfiles(
@@ -362,15 +463,13 @@ public sealed class DeviceJsonReaderService
 
         if (aircraftProfilesByName.Count == 0)
         {
-            profile.AircraftProfiles.Add(new DeviceAircraftBindingProfile
+            foreach (SupportedAircraft aircraft in SupportedAircraftService.GetAircraft())
             {
-                AircraftProfile = "F-16"
-            });
-
-            profile.AircraftProfiles.Add(new DeviceAircraftBindingProfile
-            {
-                AircraftProfile = "F-15ABCD"
-            });
+                profile.AircraftProfiles.Add(new DeviceAircraftBindingProfile
+                {
+                    AircraftProfile = aircraft.AircraftProfile
+                });
+            }
 
             return;
         }
@@ -553,12 +652,22 @@ public sealed class DeviceJsonReaderService
 
     private static string GetAircraftSortKey(string aircraftProfile)
     {
-        if (string.Equals(aircraftProfile, "F-16", StringComparison.OrdinalIgnoreCase))
-            return "000_F-16";
+        // Registered aircraft sort in registry order (F-16 first)
+        IReadOnlyList<SupportedAircraft> aircraft = SupportedAircraftService.GetAircraft();
 
-        if (string.Equals(aircraftProfile, "F-15ABCD", StringComparison.OrdinalIgnoreCase))
-            return "001_F-15ABCD";
+        for (int index = 0; index < aircraft.Count; index++)
+        {
+            if (string.Equals(
+                aircraft[index].AircraftProfile,
+                aircraftProfile,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return $"{index:D3}_{aircraftProfile}";
+            }
+        }
 
+        // Preserve aircraft profiles found in saved JSON folder, even if no longer registered.
+        // Sort them last. They are not available in Controls without a loaded FULL KEY.
         return "999_" + aircraftProfile;
     }
 
@@ -788,6 +897,9 @@ public sealed class DeviceJsonReaderService
 
         [DataMember(Name = "invert")]
         public bool? Invert { get; set; }
+
+        [DataMember(Name = "center_offset")]
+        public int? CenterOffset { get; set; }
 
         [DataMember(Name = "afterburner_detent")]
         public int? AfterburnerDetent { get; set; }

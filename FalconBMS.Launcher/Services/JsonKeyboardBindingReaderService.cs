@@ -1,9 +1,12 @@
 ﻿using FalconBMS.Launcher.Models;
+using FalconBMS.Launcher.Models.Legacy;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.Serialization;
+using System.Text.Json;
 
 namespace FalconBMS.Launcher.Services;
 
@@ -22,30 +25,35 @@ public sealed class JsonKeyboardBindingReaderService
 {
     private const string KeyComboCallbackName = "CommandsSetKeyCombo";
 
+    // Keyboard assignments the USER had made that no longer exist in the current
+    // FULL key files. Filled by Apply() on every read. MainViewModel shows these
+    // in the "controls removed" popup. Unmodified rows are not listed.
+    public List<LegacyImportSkippedItem> ObsoleteCallbacks { get; } = new();
+
     public bool Apply(string baseDir, BindingModel bindingModel)
     {
+        ObsoleteCallbacks.Clear();
+
         string actionId = DebugDiagnosticsService.CreateActionId("JSONREAD");
         DebugDiagnosticsService.Info($"Keyboard JSON read begin. | ActionId={actionId}");
 
         string jsonDir = Path.Combine(baseDir, "User", "Config", "JSON");
 
-        bool f16NeedsCatalogSync = ApplyProfile(
-            jsonDir,
-            bindingModel,
-            "F-16",
-            "KeyboardBindings_F-16.json",
-            fallbackFileName: "KeyboardBindings.json",
-            actionId);
+        bool needsCatalogSync = false;
 
-        bool f15NeedsCatalogSync = ApplyProfile(
-            jsonDir,
-            bindingModel,
-            "F-15ABCD",
-            "KeyboardBindings_F-15ABCD.json",
-            fallbackFileName: null,
-            actionId);
+        foreach (SupportedAircraft aircraft in SupportedAircraftService.GetAircraft())
+        {
+            // The legacy fallback name comes from the registry (F-16 only)
+            bool profileNeedsCatalogSync = ApplyProfile(
+                jsonDir,
+                bindingModel,
+                aircraft.AircraftProfile,
+                aircraft.KeyboardJsonFileName,
+                fallbackFileName: aircraft.LegacyKeyboardJsonFileName,
+                actionId);
 
-        bool needsCatalogSync = f16NeedsCatalogSync || f15NeedsCatalogSync;
+            needsCatalogSync |= profileNeedsCatalogSync;
+        }
 
         DebugDiagnosticsService.Info(
             $"Keyboard JSON read end. NeedsCatalogSync={needsCatalogSync} | ActionId={actionId}");
@@ -53,7 +61,7 @@ public sealed class JsonKeyboardBindingReaderService
         return needsCatalogSync;
     }
 
-    private static bool ApplyProfile(
+    private bool ApplyProfile(
         string configDir,
         BindingModel bindingModel,
         string aircraftProfile,
@@ -240,6 +248,67 @@ public sealed class JsonKeyboardBindingReaderService
 
             if (bindingRow is null)
             {
+                missing++;
+
+                // Warn only when BOTH are true:
+                //   1. the user had assigned this row (is_modified), and
+                //   2. the callback is gone from the whole current FULL profile.
+                // Condition 2 matters because a callback that still exists in FULL
+                // but moved to a different line can also end up unmatched here.
+                bool callbackStillInFull =
+                    profile.Rows.Any(fullRow =>
+                        string.Equals(
+                            fullRow.CallbackName,
+                            callbackName,
+                            StringComparison.OrdinalIgnoreCase));
+
+                if (jsonRow.IsModified == true && !callbackStillInFull)
+                {
+                    string description =
+                        string.IsNullOrWhiteSpace(jsonRow.Description)
+                            ? ""
+                            : $" ({jsonRow.Description?.Trim()})";
+
+                    ObsoleteCallbacks.Add(new LegacyImportSkippedItem
+                    {
+                        SourceName = "Keyboard",
+                        ControlName = $"{aircraftProfile}: {callbackName}{description}",
+                        Reason = "This control is no longer available in the current BMS key files."
+                    });
+
+                    DebugDiagnosticsService.Warn(
+                        $"Obsolete keyboard callback | Aircraft={aircraftProfile} | Callback={callbackName} | ActionId={actionId}");
+                }
+
+                continue;
+            }
+
+            if (matchedRows.Contains(bindingRow))
+            {
+                // The FULL row was already matched by an earlier JSON entry.
+                // Preserve this additional binding as another row for the same callback.
+                bool duplicateRowIsUserModified =
+                    IsJsonRowUserModified(
+                        jsonRow,
+                        bindingRow);
+
+                if (duplicateRowIsUserModified)
+                {
+                    BindingRow restoredRow =
+                        CreateDuplicateCallbackRowFromJson(
+                            jsonRow,
+                            bindingRow);
+
+                    InsertAfterLastCallbackRow(
+                        profile,
+                        restoredRow);
+
+                    matchedRows.Add(restoredRow);
+                    userModifiedRows++;
+                    applied++;
+                    continue;
+                }
+
                 missing++;
                 continue;
             }
@@ -447,9 +516,15 @@ public sealed class JsonKeyboardBindingReaderService
             CallbackName = KeyComboCallbackName,
             SoundId = jsonRow.SoundId ?? templateRow?.SoundId ?? -1,
             Unused = jsonRow.Unused ?? templateRow?.Unused ?? 0,
-            KeyScancode = jsonRow.KeyScancode ?? templateRow?.KeyScancode ?? "0xFFFFFFFF",
+            KeyScancode = ReadScancode(
+                jsonRow.KeyScancode,
+                templateRow?.KeyScancode ?? "0xFFFFFFFF",
+                "0xFFFFFFFF"),
             KeyModifierFlags = jsonRow.KeyModifierFlags ?? templateRow?.KeyModifierFlags ?? 0,
-            ChordScancode = jsonRow.ChordScancode ?? templateRow?.ChordScancode ?? "0",
+            ChordScancode = ReadScancode(
+                jsonRow.ChordScancode,
+                templateRow?.ChordScancode ?? "0",
+                "0xFFFFFFFF"),
             ChordModifierFlags = jsonRow.ChordModifierFlags ?? templateRow?.ChordModifierFlags ?? 0,
             Visibility = jsonRow.Visibility ?? templateRow?.Visibility ?? 1,
             Description = jsonRow.Description ?? templateRow?.Description ?? "",
@@ -457,6 +532,57 @@ public sealed class JsonKeyboardBindingReaderService
             SectionName = templateRow?.SectionName ?? jsonRow.SectionName ?? "",
             IsModified = true
         };
+    }
+
+    private static BindingRow CreateDuplicateCallbackRowFromJson(
+    JsonKeyboardBindingRow jsonRow,
+    BindingRow templateRow)
+    {
+        return new BindingRow
+        {
+            SourceLineNumber = templateRow.SourceLineNumber,
+            SourceRawLine = templateRow.SourceRawLine,
+            RowKind = templateRow.RowKind,
+            CallbackName = templateRow.CallbackName,
+            SoundId = templateRow.SoundId,
+            Unused = templateRow.Unused,
+            KeyScancode = ReadScancode(
+                jsonRow.KeyScancode,
+                templateRow.KeyScancode,
+                "0xFFFFFFFF"),
+            KeyModifierFlags =
+                jsonRow.KeyModifierFlags ??
+                templateRow.KeyModifierFlags,
+            ChordScancode = ReadScancode(
+                jsonRow.ChordScancode,
+                templateRow.ChordScancode,
+                "0xFFFFFFFF"),
+            ChordModifierFlags =
+                jsonRow.ChordModifierFlags ??
+                templateRow.ChordModifierFlags,
+            Visibility = templateRow.Visibility,
+            Description = templateRow.Description,
+            CategoryName = templateRow.CategoryName,
+            SectionName = templateRow.SectionName,
+            IsModified = true
+        };
+    }
+
+    private static void InsertAfterLastCallbackRow(
+        BindingAircraftProfile profile,
+        BindingRow row)
+    {
+        int insertIndex =
+            profile.Rows.FindLastIndex(existingRow =>
+                string.Equals(
+                    existingRow.CallbackName,
+                    row.CallbackName,
+                    StringComparison.OrdinalIgnoreCase));
+
+        if (insertIndex >= 0)
+            profile.Rows.Insert(insertIndex + 1, row);
+        else
+            profile.Rows.Add(row);
     }
 
     private static void InsertAfterLastKeyComboRow(
@@ -477,6 +603,55 @@ public sealed class JsonKeyboardBindingReaderService
         return JsonFileHelper.FromJsonFile<JsonKeyboardBindingDocument>(path);
     }
 
+    // Supports legacy hexadecimal strings and the new numeric JSON format.
+    // Null represents an unassigned scancode, while a blank property
+    // retains the supplied fallback value for older JSON snapshots.
+    private static string ReadScancode(
+        JsonElement value,
+        string fallback,
+        string unassignedValue)
+    {
+        if (value.ValueKind == JsonValueKind.Undefined)
+            return fallback;
+
+        if (value.ValueKind == JsonValueKind.Null)
+            return unassignedValue;
+
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            string text = value.GetString() ?? "";
+
+            if (string.Equals(
+                text,
+                "0xFFFFFFFF",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return unassignedValue;
+            }
+
+            // Preserve the original representation of legacy string values.
+            // The existing BindingRow continues to handle internal normalization.
+            return text;
+        }
+
+        if (value.ValueKind == JsonValueKind.Number &&
+            value.TryGetUInt32(out uint numericValue))
+        {
+            if (numericValue == uint.MaxValue)
+                return unassignedValue;
+
+            if (numericValue == 0)
+                return "0";
+
+            return "0x" + numericValue.ToString(
+                "X",
+                CultureInfo.InvariantCulture);
+        }
+
+        throw new FormatException(
+            $"Invalid keyboard scancode JSON value: {value.GetRawText()}");
+    }
+
     private static bool IsJsonRowUserModified(JsonKeyboardBindingRow jsonRow, BindingRow fullRow)
     {
         if (jsonRow.IsModified.HasValue)
@@ -495,14 +670,24 @@ public sealed class JsonKeyboardBindingReaderService
         if (jsonRow.Unused.HasValue)
             bindingRow.Unused = jsonRow.Unused.Value;
 
-        if (jsonRow.KeyScancode is not null)
-            bindingRow.KeyScancode = jsonRow.KeyScancode;
+        if (jsonRow.KeyScancode.ValueKind != JsonValueKind.Undefined)
+        {
+            bindingRow.KeyScancode = ReadScancode(
+                jsonRow.KeyScancode,
+                bindingRow.KeyScancode,
+                "0xFFFFFFFF");
+        }
 
         if (jsonRow.KeyModifierFlags.HasValue)
             bindingRow.KeyModifierFlags = jsonRow.KeyModifierFlags.Value;
 
-        if (jsonRow.ChordScancode is not null)
-            bindingRow.ChordScancode = jsonRow.ChordScancode;
+        if (jsonRow.ChordScancode.ValueKind != JsonValueKind.Undefined)
+        {
+            bindingRow.ChordScancode = ReadScancode(
+                jsonRow.ChordScancode,
+                bindingRow.ChordScancode,
+                "0xFFFFFFFF");
+        }
 
         if (jsonRow.ChordModifierFlags.HasValue)
             bindingRow.ChordModifierFlags = jsonRow.ChordModifierFlags.Value;
@@ -518,19 +703,39 @@ public sealed class JsonKeyboardBindingReaderService
         if (jsonRow.Unused.HasValue && jsonRow.Unused.Value != fullRow.Unused)
             return true;
 
-        if (jsonRow.KeyScancode is not null &&
-            !string.Equals(jsonRow.KeyScancode, fullRow.KeyScancode, StringComparison.OrdinalIgnoreCase))
+        if (jsonRow.KeyScancode.ValueKind != JsonValueKind.Undefined)
         {
-            return true;
+            string keyScancode = ReadScancode(
+                jsonRow.KeyScancode,
+                fullRow.KeyScancode,
+                "0xFFFFFFFF");
+
+            if (!string.Equals(
+                keyScancode,
+                fullRow.KeyScancode,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
         if (jsonRow.KeyModifierFlags.HasValue && jsonRow.KeyModifierFlags.Value != fullRow.KeyModifierFlags)
             return true;
 
-        if (jsonRow.ChordScancode is not null &&
-            !string.Equals(jsonRow.ChordScancode, fullRow.ChordScancode, StringComparison.OrdinalIgnoreCase))
+        if (jsonRow.ChordScancode.ValueKind != JsonValueKind.Undefined)
         {
-            return true;
+            string chordScancode = ReadScancode(
+                jsonRow.ChordScancode,
+                fullRow.ChordScancode,
+                "0xFFFFFFFF");
+
+            if (!string.Equals(
+                chordScancode,
+                fullRow.ChordScancode,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
         if (jsonRow.ChordModifierFlags.HasValue && jsonRow.ChordModifierFlags.Value != fullRow.ChordModifierFlags)
@@ -619,13 +824,13 @@ public sealed class JsonKeyboardBindingReaderService
         public int? SoundId { get; set; }
 
         [DataMember(Name = "key_scancode")]
-        public string? KeyScancode { get; set; }
+        public JsonElement KeyScancode { get; set; }
 
         [DataMember(Name = "key_modifier_flags")]
         public int? KeyModifierFlags { get; set; }
 
         [DataMember(Name = "chord_scancode")]
-        public string? ChordScancode { get; set; }
+        public JsonElement ChordScancode { get; set; }
 
         [DataMember(Name = "chord_modifier_flags")]
         public int? ChordModifierFlags { get; set; }

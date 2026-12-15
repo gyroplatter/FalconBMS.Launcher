@@ -40,7 +40,6 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
     private readonly DeviceAxisDefinition? _definition;
     private readonly Action<AxisAssignViewModel> _saveAxisAssignment;
     private readonly Action _closeWindow;
-    private readonly IntPtr _hwnd;
 
     // Correlates every log line from one Assign Axis popup session
     private readonly string _actionId = DebugDiagnosticsService.CreateActionId("AXISUI");
@@ -191,14 +190,12 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
         ControlGridRowViewModel axisRow,
         IEnumerable<DeviceBindingProfile> deviceProfiles,
         string? initialDeviceKey,
-        IntPtr hwnd,
         string aircraftProfile,
         Action<AxisAssignViewModel> saveAxisAssignment,
         Action closeWindow)
     {
         _axisRow = axisRow;
         _deviceProfiles = deviceProfiles.ToList();
-        _hwnd = hwnd;
         _saveAxisAssignment = saveAxisAssignment;
         _closeWindow = closeWindow;
 
@@ -247,7 +244,6 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
 
         _captureHost.Start(
             Application.Current.Dispatcher,
-            _hwnd,
             captureKeyboard: false,
             joystickDevices: joystickDevices);
 
@@ -380,7 +376,9 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
         if (!_baselineByDeviceKey.TryGetValue(device.DurableDeviceKey, out int[] baseline))
             return;
 
-        int axisLimit = Math.Min(axisValues.Length, Math.Max(0, device.AxisCount));
+        // DirectInput axis slots can be sparse. AxisCount is the number of
+        // axes on the device, not the highest populated slot in the state array.
+        int axisLimit = Math.Min(axisValues.Length, baseline.Length);
 
         for (int axisIndex = 0; axisIndex < axisLimit; axisIndex++)
         {
@@ -406,7 +404,18 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        AxisCaptureCandidate best = candidates
+
+        bool isThrottle = string.Equals(
+            LogicalAxisName, "Throttle", StringComparison.OrdinalIgnoreCase);
+
+        // For Throttle, keep the first qualifying candidate through the stability checks.
+        // This allows linked physical throttles to move together without competing.
+        AxisCaptureCandidate? previousCandidate = isThrottle
+            ? candidates.FirstOrDefault(candidate =>
+                _stableHitsByCandidate.TryGetValue(candidate.CandidateKey, out int hits) && hits > 0)
+            : null;
+
+        AxisCaptureCandidate best = previousCandidate ?? candidates
             .OrderByDescending(candidate => candidate.Delta)
             .First();
 
@@ -415,9 +424,10 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
             .OrderByDescending(candidate => candidate.Delta)
             .FirstOrDefault();
 
-        // A noisy axis can cross the raw movement threshold while the user is moving another control.
-        // Only count the candidate when it is clearly stronger than the next moving axis.
-        if (secondBest is not null && best.Delta < secondBest.Delta * DominantAxisRatio)
+        // Keep dominance filtering for all other axes.
+        // Physically linked throttles can move equally, so either physical axis can win.
+        if (!isThrottle && secondBest is not null &&
+            best.Delta < secondBest.Delta * DominantAxisRatio)
         {
             _stableHitsByCandidate.Clear();
             StatusText = "Move one axis clearly to assign";
@@ -427,6 +437,7 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
 
             return;
         }
+
 
         foreach (string key in _stableHitsByCandidate.Keys.ToList())
         {
@@ -674,6 +685,9 @@ public sealed class AxisAssignViewModel : ViewModelBase, IDisposable
 
     public void Dispose()
     {
+        // Stop the graph timer and release its event handler before
+        // disposing the DirectInput capture session
+        Stop();
         _captureHost.Dispose();
     }
 }

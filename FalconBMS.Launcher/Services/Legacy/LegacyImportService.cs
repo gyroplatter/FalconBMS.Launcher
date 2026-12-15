@@ -21,6 +21,9 @@ public sealed class LegacyImportService
     private readonly LegacyImportBackupService
         _backupService = new();
 
+    private readonly CallbackValidationService
+        _callbackValidator = new();
+
     private readonly LegacyAutoKeyImportService
         _autoKeyImporter = new();
 
@@ -38,6 +41,149 @@ public sealed class LegacyImportService
 
     private readonly DeviceJsonWriterService
         _deviceJsonWriter = new();
+
+
+    public int ImportLegacyXmlForNewlyConnectedDevices(
+    string baseDir,
+    IReadOnlyList<StockDeviceSetupMatch> connectedMatches,
+    IReadOnlyCollection<string> existingDurableDeviceKeys)
+    {
+        string configDirectory =
+            GetConfigDirectory(
+                baseDir);
+
+        if (!Directory.Exists(configDirectory))
+            return 0;
+
+        var existingDeviceKeys =
+            new HashSet<string>(
+                existingDurableDeviceKeys
+                    .Where(key =>
+                        !string.IsNullOrWhiteSpace(key)),
+                StringComparer.OrdinalIgnoreCase);
+
+        IReadOnlyList<LegacyDeviceXmlFile> legacyXmlFiles =
+            _deviceXmlImporter.FindLegacyXmlFiles(
+                configDirectory);
+
+        if (legacyXmlFiles.Count == 0)
+            return 0;
+
+        var usedLegacyXmlPaths =
+            new HashSet<string>(
+                StringComparer.OrdinalIgnoreCase);
+
+        var importCandidates =
+            new List<(
+                StockDeviceSetupMatch Match,
+                LegacyDeviceXmlFile LegacyXml)>();
+
+        foreach (StockDeviceSetupMatch match in
+                 connectedMatches)
+        {
+            string durableDeviceKey =
+                match.Device.DurableDeviceKey;
+
+            // Devices already present in the current binding model have an existing
+            // V3 profile. Only devices missing from the model are candidates for a
+            // legacy XML mini-import when they are connected.
+            if (!string.IsNullOrWhiteSpace(
+                    durableDeviceKey) &&
+                existingDeviceKeys.Contains(
+                    durableDeviceKey))
+            {
+                continue;
+            }
+
+            LegacyDeviceXmlFile? legacyXml =
+                FindBestLegacyXml(
+                    match,
+                    legacyXmlFiles,
+                    usedLegacyXmlPaths);
+
+            if (legacyXml is null)
+                continue;
+
+            usedLegacyXmlPaths.Add(
+                legacyXml.Path);
+
+            importCandidates.Add(
+                (match, legacyXml));
+        }
+
+        if (importCandidates.Count == 0)
+            return 0;
+
+        // Match the normal v2-to-v3 import safety behavior: create a
+        // backup before writing any new V3 device JSON
+        LegacyImportBackupResult backupResult =
+            _backupService.CreateBackupForFiles(
+                configDirectory,
+                importCandidates
+                    .Select(candidate =>
+                        candidate.LegacyXml.Path)
+                    .ToArray());
+
+        if (!backupResult.Succeeded)
+        {
+            throw new IOException(
+                "The legacy device files could not be backed up. " +
+                "The hotplug migration was stopped before any changes were made. " +
+                backupResult.ErrorMessage);
+        }
+
+        var skippedItems =
+            new List<LegacyImportSkippedItem>();
+
+        var importedProfiles =
+            new List<DeviceBindingProfile>();
+
+        foreach (var candidate in
+                 importCandidates)
+        {
+            if (!_deviceXmlImporter.CanReadXml(
+                    candidate.LegacyXml.Path))
+            {
+                DebugDiagnosticsService.Warn(
+                    $"Legacy device mini-import skipped unreadable XML. Normal stock/empty fallback will be used | Device=\"{candidate.Match.Device.ProductName}\" | Xml=\"{candidate.LegacyXml.Path}\"");
+
+                continue;
+            }
+
+            // The legacy user XML is the complete source
+            DeviceBindingProfile profile =
+                _deviceXmlImporter.BuildConnectedProfile(
+                    candidate.Match,
+                    candidate.LegacyXml.Path,
+                    skippedItems);
+
+            importedProfiles.Add(
+                profile);
+        }
+
+        if (importedProfiles.Count == 0)
+        {
+            DebugDiagnosticsService.Warn(
+                $"Legacy device mini-import found matching XML but imported no device profiles. Candidates={importCandidates.Count} Backup=\"{backupResult.BackupDirectory}\"");
+
+            return 0;
+        }
+
+        // Safety measure because the mini-import doesn't receive the main BindingModel,
+        // so load the FULL KEY catalogs to learn which aircraft are available
+        IReadOnlyList<KeyCatalog> availableCatalogs =
+            _keyCatalogService.LoadForInstall(baseDir);
+
+        _deviceJsonWriter.Write(
+            baseDir,
+            importedProfiles,
+            availableCatalogs.Select(catalog => catalog.AircraftProfile));
+
+        DebugDiagnosticsService.Info(
+            $"Legacy device mini-import complete. Candidates={importCandidates.Count} Imported={importedProfiles.Count} SkippedItems={skippedItems.Count} Backup=\"{backupResult.BackupDirectory}\"");
+
+        return importedProfiles.Count;
+    }
 
     public bool HasLegacyControlFiles(
         string baseDir)
@@ -73,11 +219,9 @@ public sealed class LegacyImportService
                 Path.Combine(
                     configDirectory,
                     "DeviceSorting.txt")) ||
-            Directory.EnumerateFiles(
-                    configDirectory,
-                    "Setup.v100.*.xml",
-                    SearchOption.TopDirectoryOnly)
-                .Any();
+            _deviceXmlImporter
+                .FindLegacyXmlFiles(configDirectory)
+                .Count > 0;
     }
 
     public LegacyImportScanResult Scan(
@@ -214,7 +358,8 @@ public sealed class LegacyImportService
                     f16Result.AssignmentsImported;
 
                 missingCallbacks.UnionWith(
-                    f16Result.MissingCallbacks);
+                    f16Result.MissingCallbacks.Select(
+                        callback => $"F-16: {callback}"));
             }
 
             string f15AutoKeyPath =
@@ -233,7 +378,8 @@ public sealed class LegacyImportService
                     f15Result.AssignmentsImported;
 
                 missingCallbacks.UnionWith(
-                    f15Result.MissingCallbacks);
+                    f15Result.MissingCallbacks.Select(
+                        callback => $"F-15ABCD: {callback}"));
             }
 
             IReadOnlyList<StockDeviceSetupMatch> connectedMatches =
@@ -274,6 +420,18 @@ public sealed class LegacyImportService
                     ref legacyDeviceCount,
                     ref stockFallbackCount);
 
+            // The v2 backup was already made in Import().
+            // Remove DX/POV assignments whose callback no longer exists in the
+            // current FULL key files, and list them in the import popup.
+            // Keyboard callbacks are already handled by LegacyAutoKeyImportService.
+            List<LegacyImportSkippedItem> obsoleteDeviceItems =
+                _callbackValidator.RemoveObsolete(
+                    catalogs,
+                    deviceProfiles);
+
+            skippedItems.AddRange(
+                obsoleteDeviceItems);
+
             bindingModel.DeviceProfiles.Clear();
 
             bindingModel.DeviceProfiles.AddRange(
@@ -299,7 +457,8 @@ public sealed class LegacyImportService
 
             _deviceJsonWriter.Write(
                 baseDir,
-                bindingModel.DeviceProfiles);
+                bindingModel.DeviceProfiles,
+                bindingModel.AircraftProfiles.Select(profile => profile.AircraftProfile));
 
             var result =
                 new LegacyImportExecutionResult
@@ -335,7 +494,7 @@ public sealed class LegacyImportService
                     new LegacyImportSkippedItem
                     {
                         SourceName =
-                            "Keyboard controls",
+                            "Keyboard",
                         ControlName =
                             callbackName,
                         Reason =
@@ -343,11 +502,20 @@ public sealed class LegacyImportService
                     });
             }
 
-            if (missingCallbacks.Count > 0)
+            if (result.SkippedItems.Count > 0)
             {
+                int skippedCount =
+                    result.SkippedItems.Count;
+
+                string controlText =
+                    skippedCount == 1
+                        ? "control was"
+                        : "controls were";
+
                 result.Warnings.Add(
-                    $"{missingCallbacks.Count} controls were skipped because " +
-                    "they are not available in the current BMS Full key files.");
+                    $"{skippedCount} {controlText} skipped because " +
+                    $"{(skippedCount == 1 ? "it is" : "they are")} not available " +
+                    "in this new version BMS.");
             }
 
             return result;

@@ -116,6 +116,7 @@
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="*"/>
                             <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
 
                         <TextBlock Grid.Row="0"
@@ -147,7 +148,30 @@
                             </Canvas.Style>
                         </Canvas>
 
+                        <!-- One calibration action for the entire physical control:
+                             two axes for stick and cursor, one axis for rudder -->
                         <StackPanel Grid.Row="2"
+                                    Orientation="Horizontal"
+                                    HorizontalAlignment="Center"
+                                    Margin="0,12,0,0">
+
+                            <Button Width="100"
+                                    Command="{Binding ClearCenterCommand}"
+                                    ToolTip="Restore the default center position"
+                                    Margin="0,0,8,0">
+                                <TextBlock Text="Reset Center"
+                                           FontSize="{StaticResource FontSizeSmall}"/>
+                            </Button>
+
+                            <Button Width="100"
+                                    Command="{Binding RecenterCommand}"
+                                    ToolTip="Use the current physical position as the center point">
+                                <TextBlock Text="Center"
+                                           FontSize="{StaticResource FontSizeSmall}"/>
+                            </Button>
+                        </StackPanel>
+
+                        <StackPanel Grid.Row="3"
                                     Orientation="Horizontal"
                                     HorizontalAlignment="Center"
                                     Margin="0,12,0,0">
@@ -242,7 +266,8 @@
                                                TextTrimming="CharacterEllipsis"/>
                                 </Grid>
 
-                                <Button Grid.Row="2"
+                                <Button x:Name="MapPrimaryButton"
+                                        Grid.Row="2"
                                         Content="{Binding Primary.MapButtonText}"
                                         Width="146"
                                         HorizontalAlignment="Left"
@@ -347,11 +372,11 @@
                                         <Slider Grid.Column="1"
         Style="{StaticResource AxisPairPercentageSliderStyle}"
         Minimum="0"
-        Maximum="4"
+        Maximum="100"
         TickFrequency="1"
         IsSnapToTickEnabled="True"
         Margin="8,0,10,0"
-        Value="{Binding Primary.CurveStep,
+        Value="{Binding Primary.CurveValue,
                         Mode=TwoWay,
                         UpdateSourceTrigger=PropertyChanged}"/>
 
@@ -473,12 +498,13 @@
                                                TextTrimming="CharacterEllipsis"/>
                                 </Grid>
 
-                                <Button Grid.Row="2"
-                                        Content="{Binding Secondary.MapButtonText}"
-                                        Width="146"
-                                        HorizontalAlignment="Left"
-                                        Command="{Binding MapSecondaryCommand}"
-                                        Margin="0,0,0,12"/>
+                                <Button x:Name="MapSecondaryButton"
+                                            Grid.Row="2"
+                                            Content="{Binding Secondary.MapButtonText}"
+                                            Width="146"
+                                            HorizontalAlignment="Left"
+                                            Command="{Binding MapSecondaryCommand}"
+                                            Margin="0,0,0,12"/>
 
                                 <CheckBox Grid.Row="3"
                                           Content="Invert"
@@ -578,11 +604,11 @@
                                         <Slider Grid.Column="1"
         Style="{StaticResource AxisPairPercentageSliderStyle}"
         Minimum="0"
-        Maximum="4"
+        Maximum="100"
         TickFrequency="1"
         IsSnapToTickEnabled="True"
         Margin="8,0,10,0"
-        Value="{Binding Secondary.CurveStep,
+        Value="{Binding Secondary.CurveValue,
                         Mode=TwoWay,
                         UpdateSourceTrigger=PropertyChanged}"/>
 

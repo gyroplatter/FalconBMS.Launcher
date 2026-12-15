@@ -1026,6 +1026,35 @@
         <Setter Property="Margin" Value="0,0,0,6"/>
     </Style>
 
+    <!-- Results heading -->
+    <Style x:Key="ControlsSidebarResultHeaderTextBlockStyle"
+           TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource AppForegroundBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeMedium}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+    </Style>
+
+    <!-- Text filter placeholder -->
+    <Style x:Key="ControlsFilterPlaceholderTextBlockStyle"
+           TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource AppMutedForegroundBrush}"/>
+        <Setter Property="FontSize" Value="{StaticResource FontSizeSmall}"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="IsHitTestVisible" Value="False"/>
+        <Setter Property="Visibility" Value="Collapsed"/>
+
+        <Style.Triggers>
+            <MultiDataTrigger>
+                <MultiDataTrigger.Conditions>
+                    <Condition Binding="{Binding FilterText}" Value=""/>
+                    <Condition Binding="{Binding IsKeyboardFocusWithin, ElementName=FilterTextBox}"
+                               Value="False"/>
+                </MultiDataTrigger.Conditions>
+                <Setter Property="Visibility" Value="Visible"/>
+            </MultiDataTrigger>
+        </Style.Triggers>
+    </Style>
+
     <!-- Controls view category navigation list -->
     <Style x:Key="ControlsNavListBoxStyle"
            TargetType="ListBox">
@@ -1040,7 +1069,47 @@
            TargetType="ListBoxItem">
         <Setter Property="Padding" Value="8,6"/>
         <Setter Property="Margin" Value="0,1"/>
-        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Foreground"
+                Value="{DynamicResource AppForegroundBrush}"/>
+        <Setter Property="Background"
+                Value="Transparent"/>
+        <Setter Property="HorizontalContentAlignment"
+                Value="Stretch"/>
+
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListBoxItem">
+                    <Border x:Name="ItemBorder"
+                            Background="{TemplateBinding Background}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter
+                            HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                            VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                    </Border>
+
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ItemBorder"
+                                    Property="Background"
+                                    Value="{DynamicResource AppSurfaceAltBrush}"/>
+                        </Trigger>
+
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="ItemBorder"
+                                    Property="Background"
+                                    Value="{DynamicResource ControlsTableSubsectionBackgroundBrush}"/>
+                            <Setter Property="Foreground"
+                                    Value="{DynamicResource ControlsTableSubsectionForegroundBrush}"/>
+                        </Trigger>
+
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity"
+                                    Value="0.55"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
 
     <!-- Controls table: shared DataGrid styling. Brush values come from the active light/dark theme. -->
@@ -1054,6 +1123,13 @@
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="HorizontalContentAlignment" Value="Left"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
+    </Style>
+
+    <!-- Stretch device titles within their column headers -->
+    <Style x:Key="ControlsTableDeviceColumnHeaderStyle"
+           TargetType="DataGridColumnHeader"
+           BasedOn="{StaticResource ControlsTableColumnHeaderStyle}">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
     </Style>
 
     <Style x:Key="ControlsTableRowStyle" TargetType="DataGridRow">
@@ -1690,7 +1766,12 @@
                                           Margin="8,0,0,0"
                                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
                                           HorizontalAlignment="Left"
-                                          RecognizesAccessKey="True"/>
+                                          RecognizesAccessKey="True">
+                            <!-- Hack: block the implicit TextBlock style imposing AppForegroundBrush, so that Foreground property can be set and inherited-->
+                            <ContentPresenter.Resources>
+                                <Style TargetType="TextBlock"/>
+                            </ContentPresenter.Resources>
+                        </ContentPresenter>
                     </Grid>
 
                     <ControlTemplate.Triggers>
@@ -1712,6 +1793,12 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+    </Style>
+
+    <Style TargetType="{x:Type RadioButton}" x:Key="MainPageRadioAccented"
+            BasedOn="{StaticResource {x:Type RadioButton}}">
+        <Setter Property="Foreground" Value="{DynamicResource AppAccentBrush}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
 
     <Style TargetType="{x:Type Hyperlink}">
@@ -2319,7 +2406,7 @@
         </Setter>
     </Style>
 
-    <!-- Show only for the original unmapped TrackIR shortcut -->
+    <!-- Use the /Stock TrackIR image whenever no exe icon is available -->
     <Style x:Key="CommunityToolSeededTrackIrIconStyle"
            TargetType="Image">
         <Setter Property="Width"
@@ -2340,8 +2427,8 @@
                 <MultiDataTrigger.Conditions>
                     <Condition Binding="{Binding IsSeededTrackIr}"
                                Value="True"/>
-                    <Condition Binding="{Binding ExecutablePath}"
-                               Value=""/>
+                    <Condition Binding="{Binding IconSource}"
+                               Value="{x:Null}"/>
                 </MultiDataTrigger.Conditions>
 
                 <Setter Property="Visibility"

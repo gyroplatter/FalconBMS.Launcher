@@ -1,6 +1,7 @@
 ﻿using FalconBMS.Launcher.Models;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -28,19 +29,15 @@ public sealed class JsonKeyboardBindingWriterService
         string jsonDir = Path.Combine(baseDir, "User", "Config", "JSON");
         Directory.CreateDirectory(jsonDir);
 
-        WriteProfile(
-            jsonDir,
-            bindingModel,
-            aircraftProfile: "F-16",
-            fileName: "KeyboardBindings_F-16.json",
-            actionId: actionId);
-
-        WriteProfile(
-            jsonDir,
-            bindingModel,
-            aircraftProfile: "F-15ABCD",
-            fileName: "KeyboardBindings_F-15ABCD.json",
-            actionId: actionId);
+        foreach (SupportedAircraft aircraft in SupportedAircraftService.GetAircraft())
+        {
+            WriteProfile(
+                jsonDir,
+                bindingModel,
+                aircraftProfile: aircraft.AircraftProfile,
+                fileName: aircraft.KeyboardJsonFileName,
+                actionId: actionId);
+        }
 
         DeleteLegacyF16KeyboardJson(jsonDir, actionId);
 
@@ -150,7 +147,7 @@ public sealed class JsonKeyboardBindingWriterService
             BuildUserModifiedComboSet(profile.Rows);
 
         sb.AppendLine("{");
-        WriteProperty(sb, 1, "schema_version", 1, comma: true);
+        WriteProperty(sb, 1, "schema_version", 2, comma: true);
         WriteProperty(sb, 1, "binding_type", "keyboard", comma: true);
         WriteProperty(sb, 1, "aircraft_profile", profile.AircraftProfile, comma: true);
         WriteProperty(sb, 1, "source_catalog_path", profile.SourceCatalogPath, comma: true);
@@ -211,9 +208,9 @@ public sealed class JsonKeyboardBindingWriterService
                 ? row.SuppressedDefaultChordModifierFlags
                 : row.ChordModifierFlags;
 
-            WriteProperty(sb, 3, "key_scancode", jsonKeyScancode, comma: true);
+            WriteProperty(sb, 3, "key_scancode", ParseScancode(jsonKeyScancode), comma: true);
             WriteProperty(sb, 3, "key_modifier_flags", jsonKeyModifierFlags, comma: true);
-            WriteProperty(sb, 3, "chord_scancode", jsonChordScancode, comma: true);
+            WriteProperty(sb, 3, "chord_scancode", ParseScancode(jsonChordScancode), comma: true);
             WriteProperty(sb, 3, "chord_modifier_flags", jsonChordModifierFlags, comma: true);
 
             WriteProperty(sb, 3, "unused", row.Unused, comma: true);
@@ -235,6 +232,47 @@ public sealed class JsonKeyboardBindingWriterService
         sb.AppendLine("}");
 
         return sb.ToString();
+    }
+
+    // Convert internal BMS scancodes into nullable numeric JSON values.
+    // Unassigned keys are saved as null instead of 0xFFFFFFFF in JSON.
+    private static uint? ParseScancode(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        string scancode = value.Trim();
+
+        if (string.Equals(
+            scancode,
+            "0xFFFFFFFF",
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (scancode.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            if (uint.TryParse(
+                scancode.Substring(2),
+                NumberStyles.HexNumber,
+                CultureInfo.InvariantCulture,
+                out uint hexValue))
+            {
+                return hexValue == uint.MaxValue ? null : hexValue;
+            }
+        }
+        else if (uint.TryParse(
+            scancode,
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out uint decimalValue))
+        {
+            return decimalValue == uint.MaxValue ? null : decimalValue;
+        }
+
+        throw new FormatException(
+            $"Invalid keyboard scancode: {value}");
     }
 
     private static HashSet<string> BuildUserModifiedComboSet(
@@ -302,6 +340,28 @@ public sealed class JsonKeyboardBindingWriterService
         sb.Append(EscapeJson(name));
         sb.Append("\": ");
         sb.Append(value);
+
+        if (comma)
+            sb.Append(',');
+
+        sb.AppendLine();
+    }
+
+    private static void WriteProperty(StringBuilder sb, int indentLevel, string name, uint? value, bool comma)
+    {
+        Indent(sb, indentLevel);
+        sb.Append('"');
+        sb.Append(EscapeJson(name));
+        sb.Append("\": ");
+
+        if (value.HasValue)
+        {
+            sb.Append(value.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        else
+        {
+            sb.Append("null");
+        }
 
         if (comma)
             sb.Append(',');
