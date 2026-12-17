@@ -97,13 +97,14 @@ public sealed class LaunchPrepService
                 $"CONTROL OVERRIDES BYPASSED | Existing BMS control files left untouched | ActionId={actionId}");
         }
 
-        // Falcon BMS User.cfg is deliberately NOT part of the control bypass.
-        // RTT, VR, and the normal Launcher User.cfg processing still happen.
+        // Preserve existing control overrides when using -nocontrols in User.cfg.
+        // However, always update RTT and VR settings.
         _userCfg.SaveOverrides(
             baseDir,
             connectedDeviceProfiles,
             exportRttTextures,
-            vrEnabled);
+            vrEnabled,
+            bypassControlOverrides);
 
         // POP preferences still save normally. During a bypass launch, however,
         // do not change the active BMS key profile.

@@ -108,7 +108,7 @@
                            VerticalAlignment="Center"/>
 
                 <TextBlock Grid.Column="2"
-                           Text="Control KEY and XML files will not be generated"
+                           Text="Control changes will not be applied to BMS."
                            Foreground="{DynamicResource AppWarningTextBrush}"
                            FontSize="{StaticResource FontSizeSmall}"
                            VerticalAlignment="Center"
