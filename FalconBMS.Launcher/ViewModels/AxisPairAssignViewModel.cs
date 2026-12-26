@@ -47,6 +47,8 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
     private AxisPairCaptureTarget _captureTarget =
         AxisPairCaptureTarget.None;
 
+    private string _statusBeforeCapture = "";
+
     private sealed class AxisCaptureCandidate
     {
         public required DeviceBindingProfile Device { get; init; }
@@ -418,6 +420,9 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
 
         UpdateAxisConflicts();
         UpdateLiveGraphFromCurrentAssignments();
+
+        StartNextUnmappedAxis();
+
         RefreshRecenterAvailability();
     }
 
@@ -433,6 +438,19 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
         _captureHost.Stop();
     }
 
+    private void StartNextUnmappedAxis()
+    {
+        if (!Primary.SelectedPhysicalAxisIndex.HasValue)
+        {
+            StartCapture(AxisPairCaptureTarget.Primary);
+        }
+        else if (HasSecondaryAxis &&
+                 !Secondary.SelectedPhysicalAxisIndex.HasValue)
+        {
+            StartCapture(AxisPairCaptureTarget.Secondary);
+        }
+    }
+
     private void StartCapture(
         AxisPairCaptureTarget target)
     {
@@ -440,6 +458,21 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
             !HasSecondaryAxis)
         {
             return;
+        }
+
+        // When switching capture targets, restore the previous
+        // axis's status and conflict information.
+        if (_captureTarget != target)
+        {
+            if (_captureTarget != AxisPairCaptureTarget.None)
+            {
+                GetAxis(_captureTarget).StatusText =
+                    _statusBeforeCapture;
+
+                UpdateAxisConflicts();
+            }
+
+            _statusBeforeCapture = GetAxis(target).StatusText;
         }
 
         _captureTarget = target;
@@ -505,17 +538,21 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
 
         ClearAxisEdit(
             Primary,
-            $"Cleared. Click {Primary.MapButtonText} to assign this axis.");
+            $"Cleared");
 
         if (HasSecondaryAxis)
         {
             ClearAxisEdit(
                 Secondary,
-                $"Cleared. Click {Secondary.MapButtonText} to assign this axis.");
+                $"Cleared");
         }
 
         UpdateAxisConflicts();
         UpdateLiveGraphFromCurrentAssignments();
+
+        StartNextUnmappedAxis();
+
+        RefreshRecenterAvailability();
     }
 
     private static void ClearAxisEdit(
@@ -798,10 +835,28 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
             axisValues.Length,
             baseline.Length);
 
+        AxisEditViewModel otherAxis =
+            _captureTarget == AxisPairCaptureTarget.Primary
+                ? Secondary
+                : Primary;
+
         for (int axisIndex = 0;
              axisIndex < axisLimit;
              axisIndex++)
         {
+            // Do not capture the physical axis already assigned
+            // to the other half of this pair.
+            if (HasSecondaryAxis &&
+                !GetAxis(_captureTarget).SelectedPhysicalAxisIndex.HasValue &&
+                otherAxis.SelectedPhysicalAxisIndex == axisIndex &&
+                            string.Equals(
+                    otherAxis.SelectedDeviceKey,
+                    device.DurableDeviceKey,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             int delta = Math.Abs(
                 axisValues[axisIndex] -
                 baseline[axisIndex]);
@@ -935,6 +990,8 @@ public sealed class AxisPairAssignViewModel : ViewModelBase, IDisposable
             $"StableHits={stableHits}");
 
         UpdateAxisConflicts();
+
+        StartNextUnmappedAxis();
     }
 
     private bool TryReadAxisValues(
