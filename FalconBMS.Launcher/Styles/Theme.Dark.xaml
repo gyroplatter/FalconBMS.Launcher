@@ -110,4 +110,219 @@
     <SolidColorBrush x:Key="AppTertiaryHoverBrush" Color="#143A56"/>
     <SolidColorBrush x:Key="AppTertiaryForegroundBrush" Color="#FFFFFF"/>
 
+    <!-- Dark mode scrollbars -->
+    <Style x:Key="DarkScrollBarThumbStyle" TargetType="{x:Type Thumb}">
+        <Setter Property="Background" Value="{DynamicResource AppTertiaryBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type Thumb}">
+                    <Border x:Name="ThumbBorder"
+                            Background="{TemplateBinding Background}"/>
+
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ThumbBorder"
+                                    Property="Background"
+                                    Value="{DynamicResource AppTertiaryHoverBrush}"/>
+                        </Trigger>
+
+                        <Trigger Property="IsDragging" Value="True">
+                            <Setter TargetName="ThumbBorder"
+                                    Property="Background"
+                                    Value="{DynamicResource AppTertiaryHoverBrush}"/>
+                        </Trigger>
+
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="ThumbBorder"
+                                    Property="Opacity"
+                                    Value="0.4"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Invisible track buttons retain standard page scrolling behavior. -->
+    <Style x:Key="DarkScrollBarPageButtonStyle"
+           TargetType="{x:Type RepeatButton}">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type RepeatButton}">
+                    <Border Background="Transparent"/>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Directional scrollbar buttons. -->
+    <Style x:Key="DarkScrollBarArrowButtonStyle"
+           TargetType="{x:Type RepeatButton}">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground"
+                Value="{DynamicResource AppMutedForegroundBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type RepeatButton}">
+                    <Border x:Name="ArrowButtonBorder"
+                            Background="{TemplateBinding Background}">
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ArrowButtonBorder"
+                                    Property="Background"
+                                    Value="{DynamicResource AppTertiaryHoverBrush}"/>
+                            <Setter Property="Foreground"
+                                    Value="{DynamicResource AppTertiaryForegroundBrush}"/>
+                        </Trigger>
+
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="ArrowButtonBorder"
+                                    Property="Background"
+                                    Value="{DynamicResource AppTertiaryBrush}"/>
+                        </Trigger>
+
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.4"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Implicit style applies to all scrollbars in Dark Mode. -->
+    <Style TargetType="{x:Type ScrollBar}">
+        <Setter Property="Background"
+                Value="#3D4654"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Width"
+                Value="{DynamicResource {x:Static SystemParameters.VerticalScrollBarWidthKey}}"/>
+
+        <!-- Vertical scrollbar -->
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type ScrollBar}">
+                    <Grid Background="{TemplateBinding Background}"
+                          SnapsToDevicePixels="True">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- Scroll up -->
+                        <RepeatButton Grid.Row="0"
+                                      Height="{DynamicResource {x:Static SystemParameters.VerticalScrollBarButtonHeightKey}}"
+                                      Command="{x:Static ScrollBar.LineUpCommand}"
+                                      Style="{StaticResource DarkScrollBarArrowButtonStyle}">
+                            <Path Data="M 0,4 L 4,0 L 8,4"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RepeatButton}}"
+                                  StrokeThickness="1.5"/>
+                        </RepeatButton>
+
+                        <!-- Scroll track and draggable thumb -->
+                        <Track x:Name="PART_Track"
+                               Grid.Row="1"
+                               IsDirectionReversed="True">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Command="{x:Static ScrollBar.PageUpCommand}"
+                                              Style="{StaticResource DarkScrollBarPageButtonStyle}"/>
+                            </Track.DecreaseRepeatButton>
+
+                            <Track.Thumb>
+                                <Thumb Style="{StaticResource DarkScrollBarThumbStyle}"/>
+                            </Track.Thumb>
+
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Command="{x:Static ScrollBar.PageDownCommand}"
+                                              Style="{StaticResource DarkScrollBarPageButtonStyle}"/>
+                            </Track.IncreaseRepeatButton>
+                        </Track>
+
+                        <!-- Scroll down -->
+                        <RepeatButton Grid.Row="2"
+                                      Height="{DynamicResource {x:Static SystemParameters.VerticalScrollBarButtonHeightKey}}"
+                                      Command="{x:Static ScrollBar.LineDownCommand}"
+                                      Style="{StaticResource DarkScrollBarArrowButtonStyle}">
+                            <Path Data="M 0,0 L 4,4 L 8,0"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RepeatButton}}"
+                                  StrokeThickness="1.5"/>
+                        </RepeatButton>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+
+        <Style.Triggers>
+            <!-- Horizontal scrollbar -->
+            <Trigger Property="Orientation" Value="Horizontal">
+                <Setter Property="Width" Value="Auto"/>
+                <Setter Property="Height"
+                        Value="{DynamicResource {x:Static SystemParameters.HorizontalScrollBarHeightKey}}"/>
+
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="{x:Type ScrollBar}">
+                            <Grid Background="{TemplateBinding Background}"
+                                  SnapsToDevicePixels="True">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Scroll left -->
+                                <RepeatButton Grid.Column="0"
+                                              Width="{DynamicResource {x:Static SystemParameters.HorizontalScrollBarButtonWidthKey}}"
+                                              Command="{x:Static ScrollBar.LineLeftCommand}"
+                                              Style="{StaticResource DarkScrollBarArrowButtonStyle}">
+                                    <Path Data="M 4,0 L 0,4 L 4,8"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RepeatButton}}"
+                                          StrokeThickness="1.5"/>
+                                </RepeatButton>
+
+                                <!-- Scroll track and draggable thumb -->
+                                <Track x:Name="PART_Track"
+                                       Grid.Column="1"
+                                       IsDirectionReversed="False">
+                                    <Track.DecreaseRepeatButton>
+                                        <RepeatButton Command="{x:Static ScrollBar.PageLeftCommand}"
+                                                      Style="{StaticResource DarkScrollBarPageButtonStyle}"/>
+                                    </Track.DecreaseRepeatButton>
+
+                                    <Track.Thumb>
+                                        <Thumb Style="{StaticResource DarkScrollBarThumbStyle}"/>
+                                    </Track.Thumb>
+
+                                    <Track.IncreaseRepeatButton>
+                                        <RepeatButton Command="{x:Static ScrollBar.PageRightCommand}"
+                                                      Style="{StaticResource DarkScrollBarPageButtonStyle}"/>
+                                    </Track.IncreaseRepeatButton>
+                                </Track>
+
+                                <!-- Scroll right -->
+                                <RepeatButton Grid.Column="2"
+                                              Width="{DynamicResource {x:Static SystemParameters.HorizontalScrollBarButtonWidthKey}}"
+                                              Command="{x:Static ScrollBar.LineRightCommand}"
+                                              Style="{StaticResource DarkScrollBarArrowButtonStyle}">
+                                    <Path Data="M 0,0 L 4,4 L 0,8"
+                                          Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RepeatButton}}"
+                                          StrokeThickness="1.5"/>
+                                </RepeatButton>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
 </ResourceDictionary>
