@@ -939,7 +939,8 @@
     <!-- Controls view category navigation list -->
     <Style x:Key="ControlsNavListBoxStyle"
            TargetType="ListBox">
-        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource AppBorderBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource AppForegroundBrush}"/>
         <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Disabled"/>
@@ -949,7 +950,7 @@
     <Style x:Key="ControlsNavListBoxItemStyle"
            TargetType="ListBoxItem">
         <Setter Property="Padding" Value="8,6"/>
-        <Setter Property="Margin" Value="0,1"/>
+        <Setter Property="Margin" Value="0"/>
         <Setter Property="Foreground"
                 Value="{DynamicResource AppForegroundBrush}"/>
         <Setter Property="Background"
@@ -991,6 +992,18 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+
+        <!-- Indent stick and throttle subcategory navigation items. -->
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding}" Value="Stick">
+                <Setter Property="Padding" Value="24,6,8,6"/>
+            </DataTrigger>
+
+            <DataTrigger Binding="{Binding}" Value="Throttle">
+                <Setter Property="Padding" Value="24,6,8,6"/>
+            </DataTrigger>
+        </Style.Triggers>
+
     </Style>
 
     <!-- Controls table: shared DataGrid styling. Brush values come from the active light/dark theme. -->

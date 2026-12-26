@@ -18,6 +18,9 @@ public sealed class ControlsViewModel : ViewModelBase
     private const string AxisCategoryName = "AXIS";
     private const string UnassignedKeysLabel = "UNASSIGNED KEYS";
 
+    private const string StickLabel = "Stick";
+    private const string ThrottleLabel = "Throttle";
+
     private readonly KeyControlsGridBuilderService _keyGridBuilder = new();
     private readonly AxisControlsGridBuilderService _axisGridBuilder = new();
     private readonly BindingJsonImportExportService _bindingJsonImportExport = new();
@@ -807,6 +810,15 @@ public sealed class ControlsViewModel : ViewModelBase
         Categories.Add(AllActionsLabel);
         Categories.Add(AllAxesLabel);
 
+        SupportedAircraft? aircraft = SupportedAircraftService.FindByAircraftProfile(
+            SelectedProfile?.AircraftProfile);
+
+        // Group subsection headers by parent category once,
+        // avoiding repeated searches through all mapping rows.
+        var sectionsByCategory = _allRows
+            .Where(row => row.IsSectionHeader)
+            .ToLookup(row => row.CategoryName, StringComparer.OrdinalIgnoreCase);
+
         foreach (string category in _allRows
                      .Where(row => row.IsCategoryHeader)
                      .Select(row => row.CategoryName)
@@ -814,11 +826,31 @@ public sealed class ControlsViewModel : ViewModelBase
                      .Distinct())
         {
             // The axis builder creates an AXIS category internally.
-            // The UI should show always show  "ALL AXES" in the second position.
+            // The UI should always show "ALL AXES" in the second position.
             if (string.Equals(category, AxisCategoryName, StringComparison.OrdinalIgnoreCase))
                 continue;
 
             Categories.Add(category);
+
+            // Insert dedicated subcategories beneath their parent category.
+            if (aircraft is not null)
+            {
+                var sections = sectionsByCategory[category];
+
+                if (!string.IsNullOrWhiteSpace(aircraft.StickSectionName) &&
+                    sections.Any(row =>
+                        string.Equals(row.SectionName, aircraft.StickSectionName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Categories.Add(StickLabel);
+                }
+
+                if (!string.IsNullOrWhiteSpace(aircraft.ThrottleSectionName) &&
+                    sections.Any(row =>
+                        string.Equals(row.SectionName, aircraft.ThrottleSectionName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Categories.Add(ThrottleLabel);
+                }
+            }
         }
 
         // This is a generated helper category, not a real .key category.
@@ -859,10 +891,13 @@ public sealed class ControlsViewModel : ViewModelBase
         }
         else
         {
+            // Resolve the category filter once before evaluating mapping rows.
+            var categoryFilter = GetCategoryFilter();
+
             // Determine which normal rows match before rebuilding the visible list.
             HashSet<ControlGridRowViewModel> matchingRows = _allRows
                 .Where(row => !row.IsCategoryHeader && !row.IsSectionHeader)
-                .Where(PassesCategoryFilter)
+                .Where(categoryFilter)
                 .Where(PassesTextFilter)
                 .ToHashSet();
 
@@ -949,22 +984,43 @@ public sealed class ControlsViewModel : ViewModelBase
         SelectedRow = null;
     }
 
-    private bool PassesCategoryFilter(ControlGridRowViewModel row)
+    private Func<ControlGridRowViewModel, bool> GetCategoryFilter()
     {
-        if (string.IsNullOrWhiteSpace(SelectedCategory) ||
-            string.Equals(SelectedCategory, AllActionsLabel, StringComparison.OrdinalIgnoreCase))
+        string selectedCategory = SelectedCategory;
+
+        if (string.IsNullOrWhiteSpace(selectedCategory) ||
+            string.Equals(selectedCategory, AllActionsLabel, StringComparison.OrdinalIgnoreCase))
         {
-            return true;
+            return _ => true;
         }
 
-        if (string.Equals(SelectedCategory, AllAxesLabel, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(selectedCategory, AllAxesLabel, StringComparison.OrdinalIgnoreCase))
         {
-            return row.IsAxisRow ||
-                   row.IsAxisPairRow ||
-                   string.Equals(row.CategoryName, AxisCategoryName, StringComparison.OrdinalIgnoreCase);
+            return row => row.IsAxisRow ||
+                          row.IsAxisPairRow ||
+                          string.Equals(row.CategoryName, AxisCategoryName, StringComparison.OrdinalIgnoreCase);
         }
 
-        return string.Equals(row.CategoryName, SelectedCategory, StringComparison.OrdinalIgnoreCase);
+        // Resolve dedicated subsection filters once per filtering operation.
+        bool isStick = string.Equals(selectedCategory, StickLabel, StringComparison.OrdinalIgnoreCase);
+
+        if (isStick ||
+            string.Equals(selectedCategory, ThrottleLabel, StringComparison.OrdinalIgnoreCase))
+        {
+            SupportedAircraft? aircraft = SupportedAircraftService.FindByAircraftProfile(
+                SelectedProfile?.AircraftProfile);
+
+            string? sectionName = isStick
+                ? aircraft?.StickSectionName
+                : aircraft?.ThrottleSectionName;
+
+            if (!string.IsNullOrWhiteSpace(sectionName))
+            {
+                return row => string.Equals(row.SectionName, sectionName, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        return row => string.Equals(row.CategoryName, selectedCategory, StringComparison.OrdinalIgnoreCase);
     }
 
     private bool PassesTextFilter(ControlGridRowViewModel row)
