@@ -150,7 +150,7 @@ public sealed class LegacyImportService
                 continue;
             }
 
-            // The legacy user XML is the complete source
+            // Import the legacy user XML with STOCK fallback for an empty F-15ABCD profile.
             DeviceBindingProfile profile =
                 _deviceXmlImporter.BuildConnectedProfile(
                     candidate.Match,

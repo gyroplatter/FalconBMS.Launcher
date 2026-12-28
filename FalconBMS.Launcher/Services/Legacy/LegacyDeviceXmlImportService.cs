@@ -114,6 +114,32 @@ public sealed class LegacyDeviceXmlImportService
                 profile,
                 skippedItems);
 
+            // Populate F-15ABCD from STOCK if the legacy aircraft profile is empty.
+            int f15Index = profile.AircraftProfiles.FindIndex(aircraft =>
+                string.Equals(
+                    aircraft.AircraftProfile,
+                    "F-15ABCD",
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (f15Index >= 0)
+            {
+                DeviceAircraftBindingProfile f15Profile =
+                    profile.AircraftProfiles[f15Index];
+
+                if (f15Profile.ButtonBindings.Count == 0 &&
+                    f15Profile.PovBindings.Count == 0)
+                {
+                    f15Profile = _stockProfileBuilder.BuildStockAircraftProfile(
+                        match,
+                        "F-15ABCD");
+
+                    profile.AircraftProfiles[f15Index] = f15Profile;
+
+                    DebugDiagnosticsService.Info(
+                        $"Legacy F-15ABCD stock fallback | Device=\"{profile.ProductName}\" | ButtonBindings={f15Profile.ButtonBindings.Count} | PovBindings={f15Profile.PovBindings.Count}");
+                }
+            }
+
             return profile;
         }
 

@@ -127,7 +127,9 @@ public sealed class DeviceBindingProfileBuilderService
     /// matched for this device.
     /// </summary>
     private static Dictionary<string, DeviceAircraftBindingProfile>
-        LoadStockJsonAircraftProfiles(StockDeviceSetupMatch match)
+        LoadStockJsonAircraftProfiles(
+            StockDeviceSetupMatch match,
+            string? aircraftProfileName = null)
     {
         var aircraftProfiles =
             new Dictionary<string, DeviceAircraftBindingProfile>(
@@ -135,6 +137,15 @@ public sealed class DeviceBindingProfileBuilderService
 
         foreach (KeyValuePair<string, string> stockJson in match.StockJsonPaths)
         {
+            if (aircraftProfileName is not null &&
+                !string.Equals(
+                    stockJson.Key,
+                    aircraftProfileName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             try
             {
                 DeviceAircraftBindingProfile aircraftProfile =
@@ -158,6 +169,45 @@ public sealed class DeviceBindingProfileBuilderService
         }
 
         return aircraftProfiles;
+    }
+
+    /// <summary>
+    /// Loads STOCK button and POV bindings for a single aircraft.
+    /// STOCK JSON takes precedence over STOCK XML.
+    /// </summary>
+    internal DeviceAircraftBindingProfile BuildStockAircraftProfile(
+        StockDeviceSetupMatch match,
+        string aircraftProfileName)
+    {
+        var stockJsonProfiles =
+            LoadStockJsonAircraftProfiles(match, aircraftProfileName);
+
+        if (stockJsonProfiles.TryGetValue(
+                aircraftProfileName,
+                out DeviceAircraftBindingProfile? jsonProfile))
+        {
+            return jsonProfile;
+        }
+
+        DeviceBindingProfile profile = CreateProfile(match);
+
+        string[] excludedAircraft = profile.AircraftProfiles
+            .Where(aircraft =>
+                !string.Equals(
+                    aircraft.AircraftProfile,
+                    aircraftProfileName,
+                    StringComparison.OrdinalIgnoreCase))
+            .Select(aircraft => aircraft.AircraftProfile)
+            .ToArray();
+
+        _stockXmlButtonParser.ApplyButtons(profile, excludedAircraft);
+        _stockXmlPovParser.ApplyPovs(profile, excludedAircraft);
+
+        return profile.AircraftProfiles.Single(aircraft =>
+            string.Equals(
+                aircraft.AircraftProfile,
+                aircraftProfileName,
+                StringComparison.OrdinalIgnoreCase));
     }
 
     private DeviceBindingProfile CreateProfile(StockDeviceSetupMatch match)
