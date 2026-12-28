@@ -1,4 +1,5 @@
 ﻿using FalconBMS.Launcher.Models;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -25,11 +26,46 @@ public sealed class DeviceBindingProfileBuilderService
         {
             DeviceBindingProfile profile = CreateProfile(match);
 
+            Dictionary<string, DeviceAircraftBindingProfile> stockJsonProfiles =
+                LoadStockJsonAircraftProfiles(match);
+
+            ApplySharedStockAxes(profile, match, stockJsonProfiles);
+
             if (profile.Source == DeviceBindingSource.StockXml)
             {
-                _stockXmlAxisParser.ApplyAxes(profile);
-                _stockXmlButtonParser.ApplyButtons(profile);
-                _stockXmlPovParser.ApplyPovs(profile);
+                // XML supplies buttons and POVs only for aircraft
+                // that do not have a a STOCK JSON.
+                if (stockJsonProfiles.Count < profile.AircraftProfiles.Count)
+                {
+                    _stockXmlButtonParser.ApplyButtons(
+                        profile,
+                        stockJsonProfiles.Keys);
+
+                    _stockXmlPovParser.ApplyPovs(
+                        profile,
+                        stockJsonProfiles.Keys);
+                }
+            }
+
+            for (int index = 0; index < profile.AircraftProfiles.Count; index++)
+            {
+                string aircraftProfile =
+                    profile.AircraftProfiles[index].AircraftProfile;
+
+                if (stockJsonProfiles.TryGetValue(
+                        aircraftProfile,
+                        out DeviceAircraftBindingProfile? jsonProfile))
+                {
+                    profile.AircraftProfiles[index] = jsonProfile;
+                }
+            }
+
+            // Update the source after XML parsing has completed.
+            if (stockJsonProfiles.Count > 0)
+            {
+                profile.Source = match.HasStockXml
+                    ? DeviceBindingSource.MixedStock
+                    : DeviceBindingSource.StockJson;
             }
 
             profiles.Add(profile);
@@ -46,6 +82,82 @@ public sealed class DeviceBindingProfileBuilderService
             $"Device binding profiles built | Count={profiles.Count}");
 
         return profiles;
+    }
+
+    /// <summary>
+    /// Select one STOCK axis source while axes remain shared across all aircraft profiles.
+    /// </summary>
+    private void ApplySharedStockAxes(
+        DeviceBindingProfile profile,
+        StockDeviceSetupMatch match,
+        Dictionary<string, DeviceAircraftBindingProfile> stockJsonProfiles)
+    {
+        // F-16 STOCK JSON is the preferred shared axis source.
+        if (stockJsonProfiles.ContainsKey("F-16"))
+        {
+            DeviceJsonReaderService.ReadStockAxes(
+                profile,
+                match.StockJsonPaths["F-16"]);
+
+            return;
+        }
+
+        // Fall back to the legacy STOCK XML.
+        if (match.HasStockXml)
+        {
+            _stockXmlAxisParser.ApplyAxes(profile);
+            return;
+        }
+
+        // Without F-16 JSON or XML, use another aircraft's STOCK JSON.
+        foreach (string aircraftProfile in stockJsonProfiles.Keys)
+        {
+            DeviceJsonReaderService.ReadStockAxes(
+                profile,
+                match.StockJsonPaths[aircraftProfile]);
+
+            return;
+        }
+
+        // No STOCK source exists. Keep the unassigned axes.
+    }
+
+    /// <summary>
+    /// Loads button and POV mappings from the STOCK JSON files
+    /// matched for this device.
+    /// </summary>
+    private static Dictionary<string, DeviceAircraftBindingProfile>
+        LoadStockJsonAircraftProfiles(StockDeviceSetupMatch match)
+    {
+        var aircraftProfiles =
+            new Dictionary<string, DeviceAircraftBindingProfile>(
+                StringComparer.OrdinalIgnoreCase);
+
+        foreach (KeyValuePair<string, string> stockJson in match.StockJsonPaths)
+        {
+            try
+            {
+                DeviceAircraftBindingProfile aircraftProfile =
+                    DeviceJsonReaderService.ReadStockAircraftProfile(
+                        stockJson.Value,
+                        stockJson.Key);
+
+                aircraftProfiles.Add(
+                    stockJson.Key,
+                    aircraftProfile);
+
+                DebugDiagnosticsService.Info(
+                    $"Stock JSON aircraft bindings loaded | Device=\"{match.Device.ProductName}\" | Aircraft={stockJson.Key} | File=\"{stockJson.Value}\" | ButtonBindings={aircraftProfile.ButtonBindings.Count} | PovBindings={aircraftProfile.PovBindings.Count}");
+            }
+            catch (Exception ex)
+            {
+                DebugDiagnosticsService.Exception(
+                    ex,
+                    $"Failed loading STOCK JSON. Path=\"{stockJson.Value}\"");
+            }
+        }
+
+        return aircraftProfiles;
     }
 
     private DeviceBindingProfile CreateProfile(StockDeviceSetupMatch match)

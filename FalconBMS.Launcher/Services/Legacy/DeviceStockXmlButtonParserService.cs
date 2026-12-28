@@ -1,5 +1,6 @@
 ﻿using FalconBMS.Launcher.Models;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Xml.Linq;
@@ -15,7 +16,9 @@ public sealed class DeviceStockXmlButtonParserService
 {
     private const string DoNothingCallback = "SimDoNothing";
 
-    public void ApplyButtons(DeviceBindingProfile profile)
+    public void ApplyButtons(
+        DeviceBindingProfile profile,
+        ICollection<string>? excludedAircraft = null)
     {
         if (profile.Source != DeviceBindingSource.StockXml)
             return;
@@ -33,7 +36,7 @@ public sealed class DeviceStockXmlButtonParserService
             XDocument document = XDocument.Load(profile.StockXmlPath);
 
             XElement? rootDx = document.Root?.Element("dx");
-            if (rootDx is not null)
+            if (rootDx is not null && excludedAircraft?.Contains("F-16") != true)
             {
                 DeviceAircraftBindingProfile? f16Profile = profile.AircraftProfiles.FirstOrDefault(aircraft =>
                     string.Equals(aircraft.AircraftProfile, "F-16", StringComparison.OrdinalIgnoreCase));
@@ -50,6 +53,10 @@ public sealed class DeviceStockXmlButtonParserService
             // One section per registered aircraft. Root <dx> still means F-16 (handled above)
             foreach (SupportedAircraft aircraft in SupportedAircraftService.GetAircraft())
             {
+                // Do not import XML buttons for an aircraft supplied by STOCK JSON.
+                if (excludedAircraft?.Contains(aircraft.AircraftProfile) == true)
+                    continue;
+
                 ApplyAircraftSpecificDxSection(
                     profile,
                     document,

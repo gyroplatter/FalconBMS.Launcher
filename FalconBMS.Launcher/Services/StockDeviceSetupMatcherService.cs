@@ -47,7 +47,138 @@ public sealed class StockDeviceSetupMatcherService
             matches.Add(match);
         }
 
+        MatchStockJsonFiles(stockDir, matches);
+
         return matches;
+    }
+
+    /// <summary>
+    /// Finds STOCK JSON matches independently for each supported aircraft.
+    /// Each STOCK JSON is read once per matching pass.
+    /// </summary>
+    private static void MatchStockJsonFiles(
+        string stockDir,
+        IReadOnlyList<StockDeviceSetupMatch> matches)
+    {
+        foreach (SupportedAircraft aircraft in SupportedAircraftService.GetAircraft())
+        {
+            string aircraftStockDir =
+                Path.Combine(stockDir, aircraft.AircraftProfile);
+
+            if (!Directory.Exists(aircraftStockDir))
+                continue;
+
+            var stockJsonFiles = new List<StockJsonDevice>();
+
+            foreach (string path in Directory.GetFiles(
+                         aircraftStockDir,
+                         "DeviceBindings_*.json",
+                         SearchOption.TopDirectoryOnly))
+            {
+                try
+                {
+                    StockJsonDevice? stockJson =
+                        JsonFileHelper.FromJsonFile<StockJsonDevice>(path);
+
+                    if (stockJson is not null)
+                    {
+                        stockJson.FilePath = path;
+                        stockJsonFiles.Add(stockJson);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DebugDiagnosticsService.Exception(
+                        ex,
+                        $"Failed reading STOCK JSON. Path=\"{path}\"");
+                }
+            }
+
+            foreach (StockDeviceSetupMatch match in matches)
+            {
+                StockJsonDevice? stockJson = FindStockJsonMatch(
+                    match.Device,
+                    stockJsonFiles,
+                    out string matchMethod);
+
+                if (stockJson is null)
+                {
+                    DebugDiagnosticsService.Info(
+                        $"Stock JSON missing | Aircraft={aircraft.AircraftProfile} | Device=\"{match.Device.ProductName}\" | PIDVID={match.Device.PidVid}");
+
+                    continue;
+                }
+
+                match.StockJsonPaths.Add(
+                    aircraft.AircraftProfile,
+                    stockJson.FilePath);
+
+                DebugDiagnosticsService.Info(
+                    $"Stock JSON matched | Aircraft={aircraft.AircraftProfile} | MatchMethod={matchMethod} | Device=\"{match.Device.ProductName}\" | PIDVID={match.Device.PidVid} | File=\"{Path.GetFileName(stockJson.FilePath)}\"");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Matches STOCK JSON device metadata in order:
+    /// PIDVID, product name, then instance name.
+    /// </summary>
+    private static StockJsonDevice? FindStockJsonMatch(
+        InputDeviceInfo device,
+        IReadOnlyList<StockJsonDevice> stockJsonFiles,
+        out string matchMethod)
+    {
+        string pidVid = NormalizePidVid(device.PidVid);
+
+        StockJsonDevice? match = stockJsonFiles.FirstOrDefault(stockJson =>
+            !string.IsNullOrWhiteSpace(pidVid) &&
+            NormalizePidVid(stockJson.PidVid) == pidVid);
+
+        if (match is not null)
+        {
+            matchMethod = "PidVid";
+            return match;
+        }
+
+        string productName = Normalize(device.ProductName);
+
+        match = stockJsonFiles.FirstOrDefault(stockJson =>
+            !string.IsNullOrWhiteSpace(productName) &&
+            Normalize(stockJson.ProductName) == productName);
+
+        if (match is not null)
+        {
+            matchMethod = "ProductName";
+            return match;
+        }
+
+        string instanceName = Normalize(device.InstanceName);
+
+        match = stockJsonFiles.FirstOrDefault(stockJson =>
+            !string.IsNullOrWhiteSpace(instanceName) &&
+            Normalize(stockJson.InstanceName) == instanceName);
+
+        if (match is not null)
+        {
+            matchMethod = "InstanceName";
+            return match;
+        }
+
+        matchMethod = "None";
+        return null;
+    }
+
+    /// <summary>
+    /// Only the existing JSON device identity fields are needed for matching.
+    /// FilePath is assigned after reading the file.
+    /// </summary>
+    private sealed class StockJsonDevice
+    {
+        public string PidVid { get; set; } = "";
+        public string ProductName { get; set; } = "";
+        public string InstanceName { get; set; } = "";
+
+        public string FilePath { get; set; } = "";
     }
 
     private static StockDeviceSetupMatch FindBestStockXmlMatch(

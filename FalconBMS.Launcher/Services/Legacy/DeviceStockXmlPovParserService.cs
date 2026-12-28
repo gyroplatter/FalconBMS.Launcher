@@ -1,5 +1,6 @@
 ﻿using FalconBMS.Launcher.Models;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Xml.Linq;
@@ -13,7 +14,9 @@ public sealed class DeviceStockXmlPovParserService
 {
     private const string DoNothingCallback = "SimDoNothing";
 
-    public void ApplyPovs(DeviceBindingProfile profile)
+    public void ApplyPovs(
+        DeviceBindingProfile profile,
+        ICollection<string>? excludedAircraft = null)
     {
         if (profile.Source != DeviceBindingSource.StockXml)
             return;
@@ -31,8 +34,7 @@ public sealed class DeviceStockXmlPovParserService
             XDocument doc = XDocument.Load(profile.StockXmlPath);
 
             XElement? rootPov = doc.Root?.Element("pov");
-
-            if (rootPov != null)
+            if (rootPov != null && excludedAircraft?.Contains("F-16") != true)
             {
                 DeviceAircraftBindingProfile? f16Profile = profile.AircraftProfiles.FirstOrDefault(aircraft =>
                     string.Equals(aircraft.AircraftProfile, "F-16", StringComparison.OrdinalIgnoreCase));
@@ -49,6 +51,10 @@ public sealed class DeviceStockXmlPovParserService
             // One section per registered aircraft. Root <pov> still means F-16 (handled above).
             foreach (SupportedAircraft aircraft in SupportedAircraftService.GetAircraft())
             {
+                // Do not import XML POVs for an aircraft supplied by STOCK JSON.
+                if (excludedAircraft?.Contains(aircraft.AircraftProfile) == true)
+                    continue;
+
                 ApplyAircraftSpecificPovSection(
                     profile,
                     doc,

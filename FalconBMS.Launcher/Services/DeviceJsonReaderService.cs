@@ -267,7 +267,7 @@ public sealed class DeviceJsonReaderService
         NeedsJsonSync = true;
 
         DebugDiagnosticsService.Info(
-            $"Device JSON missing. Falling back to stock XML/empty model and marking device JSON sync required | Device=\"{match.Device.ProductName}\" | DurableKey={match.Device.DurableDeviceKey} | InstanceGuid={match.Device.InstanceGuid:B} | ActionId={actionId}");
+            $"Device JSON missing. Falling back to stock JSON/XML/empty model and marking device JSON sync required | Device=\"{match.Device.ProductName}\" | DurableKey={match.Device.DurableDeviceKey} | InstanceGuid={match.Device.InstanceGuid:B} | ActionId={actionId}");
 
         return _fallbackBuilder.Build(new[] { match }).First();
     }
@@ -275,6 +275,42 @@ public sealed class DeviceJsonReaderService
     private static JsonDeviceBindingDocument? ReadDocument(string path)
     {
         return JsonFileHelper.FromJsonFile<JsonDeviceBindingDocument>(path);
+    }
+
+    /// <summary>
+    /// Reads button and POV mappings from a matched STOCK JSON
+    /// using the existing JSON binding parser.
+    /// </summary>
+    internal static DeviceAircraftBindingProfile ReadStockAircraftProfile(
+        string path,
+        string aircraftProfile)
+    {
+        JsonDeviceBindingDocument document = ReadDocument(path)
+            ?? throw new InvalidDataException($"Could not read STOCK JSON: {path}");
+
+        return BuildAircraftProfile(
+            aircraftProfile,
+            document.ButtonBindings,
+            document.PovBindings);
+    }
+
+    /// <summary>
+    /// Loads axis mappings from the selected STOCK JSON using
+    /// the existing JSON axis parser.
+    /// </summary>
+    internal static void ReadStockAxes(
+        DeviceBindingProfile profile,
+        string path)
+    {
+        JsonDeviceBindingDocument document = ReadDocument(path)
+            ?? throw new InvalidDataException($"Could not read STOCK JSON: {path}");
+
+        profile.AxisBindings.Clear();
+
+        ApplyAxisBindings(profile, document.AxisBindings);
+
+        DebugDiagnosticsService.Info(
+            $"Stock JSON axis bindings loaded | Device=\"{profile.ProductName}\" | File=\"{path}\" | AssignedAxes={profile.AxisBindings.Count(axis => axis.PhysicalAxisIndex.HasValue)}");
     }
 
     private void MarkReadFailureBlockingSave(string message)

@@ -9,5 +9,7 @@ public enum DeviceBindingSource
 {
     Empty = 0,
     StockXml = 1,
-    Json = 2
+    Json = 2,
+    StockJson = 3,
+    MixedStock = 4
 }

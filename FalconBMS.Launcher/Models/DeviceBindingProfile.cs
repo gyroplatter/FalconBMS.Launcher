@@ -72,7 +72,7 @@ public sealed class DeviceBindingProfile
     public int PovCount { get; init; }
     public bool CapabilitiesReadSuccessfully { get; init; }
 
-    public DeviceBindingSource Source { get; init; }
+    public DeviceBindingSource Source { get; internal set; }
 
     public string? StockXmlPath { get; init; }
     public string? JsonPath { get; init; }
