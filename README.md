@@ -35,7 +35,7 @@ You can also run the Launcher by opening your Falcon BMS installation folder, go
 
 <a id="checking-updates"></a>
 ### Check for Updates
-The Launcher allows you to check for updates for your installed versions of Falcon BMS.
+The Launcher allows you to check for updates to your installed versions of Falcon BMS.
 
 To check for updates, select the version of Falcon BMS you want to update from the 'BMS Version' dropdown, then click "Check for Updates".
 
@@ -67,6 +67,7 @@ If any mappings could not be converted, a message will show which controls could
 
 Note: Manually modifying the KEY or XML files will cause the Launcher to become out-of-sync with changes you've made.
 
+<a id="after-bms-updates"></a>
 ### After BMS Updates
 
 Following future Falcon BMS updates, this new Launcher checks your existing keyboard and device assignments against the controls available in the updated BMS version.
@@ -154,10 +155,9 @@ Double-clicking ‘STICK: Pitch & Roll’ or ‘TQS: Cursor X & Y’ opens a spe
 
 ![Stick Mapping Window](.github/images/controls-stick-popup.png)
 
-Each axis is mapped separately. To map an axis:
+When neither axis is mapped, the window automatically listens for movement of the first axis. Once detected and assigned, it begins listening for the second axis.
 
- - Click the appropriate ‘Map’ button in the right panel
--  A shaded bar will appear in the left panel showing which direction to move your device through its range of motion
+ - Move your stick or ministick in the direction shown in the window to assign each axis.
 
 There are additional options to tune each axis. The left panel displays both the actual physical position of your device (circle) and the in-game position (+), allowing you to see the effects of your adjustments:
 
@@ -262,16 +262,14 @@ When the Launcher loads, keyboard and device bindings are resolved independently
 6. If keyboard JSON files exist, overlay saved keyboard bindings onto the current catalog
 7. If keyboard JSON files do not exist, keep the current FULL key defaults
 8. Discover DirectInput devices
-9. Match discovered devices to stock `Setup.v100.*.xml` files, using PID/VID fallback when device names differ
-10. For each discovered device, check for an existing device JSON file:
-    - `DeviceBindings_{Aircraft}_{DurableDeviceKey}_{ProductName}.json`
-11. If device JSON exists, load that device profile from JSON
-12. If device JSON does not exist, build that device profile from matched stock XML
-13. If no stock XML exists for that device, build an empty device profile
-14. Retain saved profiles for devices that are currently offline
-15. Build the complete in-memory binding model
-16. Validate existing keyboard and device assignments against the current FULL key files
-17. If obsolete assignments are found, back up the control files, remove the obsolete assignments, and notify the user
+9. Identify available stock JSON and legacy stock XML files for each discovered device
+10. Load existing user device JSON files
+11. For missing aircraft profiles, use stock JSON bindings, falling back to legacy stock XML
+12. If no stock bindings are available, create an empty profile
+13. Retain saved profiles for devices that are currently offline
+14. Build the complete in-memory binding model
+15. Validate existing keyboard and device assignments against the current FULL key files
+16. If obsolete assignments are found, back up the control files, remove the obsolete assignments, and notify the user
 
 
 ### Save and Launch Flow
